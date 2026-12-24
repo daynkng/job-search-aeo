@@ -1,0 +1,40 @@
+# Local app state (profile, provider keys, targets, search history)
+private/
+*.sqlite*
+*.db
+*.db-*
+*.sql
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+secrets*.json
+
+# Local inputs, evidence and exports
+uploads/
+reports/
+exports/
+screenshots/
+*.pdf
+*.doc
+*.docx
+*.rtf
+*.pages
+*.csv
+*.jsonl
+*.xlsx
+*.zip
+*.tar.gz
+*.bundle
+*.log
+*.bak
+
+# Dependencies and local tooling
+node_modules/
+coverage/
+.DS_Store
