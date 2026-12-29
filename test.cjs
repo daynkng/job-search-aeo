@@ -6,7 +6,8 @@ const { test } = require("node:test"),
   { spawn } = require("node:child_process");
 const Pages = require("./pages.cjs"),
   P = require("./providers.cjs"),
-  A = require("./analysis.cjs");
+  A = require("./analysis.cjs"),
+  R = require("./rubric.cjs");
 const profile = {
   name: "Morgan Example",
   links: ["https://morgan.example/", "https://www.linkedin.com/in/morgan-ex/"],
@@ -18,7 +19,7 @@ const site = (pages) => async (url) => {
     ? { status: 404, body: "", url }
     : { status: 200, type: "text/html", body, url };
 };
-const long = "I led search relevance work for an city library. ".repeat(5);
+const long = "I led search relevance work for a city library. ".repeat(5);
 
 test("A website is read with its own subpages and nothing else", async () => {
   const read = [];
@@ -290,7 +291,7 @@ test("Each site problem is reported, and a sound site passes", () => {
     home: true,
     url: profile.links[0],
     title: "Morgan Example, search product manager",
-    description: "Search product manager who built retrieval for an city library.",
+    description: "Search product manager who built retrieval for a city library.",
     h1: "Morgan Example",
     canonical: profile.links[0],
     outbound: ["https://linkedin.com/in/morgan-ex"],
@@ -746,12 +747,20 @@ test("The review sees no rationale, and only accepted edits remain", async () =>
                 { ref: "R2", topic: "Number", theirs: "ran weekly evaluations", difference: "y", idea: "Say 80% improved." },
               ],
             }
-          : { decisions };
+          : input.startsWith("Compare two")
+            ? { answers: wording(input) }
+            : { decisions };
       },
       { run, pages, profile, fit: null, facts },
     ).then((r) => ({ ...r, sent }));
   };
-  const ok = await go([{ id: 0, decision: "accept" }]);
+  const claims = [{ claim: "31% of slow queries", source: "S1", quote: "returned results for 31% of slow queries" }];
+  const ok = await go([{ id: 0, decision: "accept", claims }]);
+  assert.equal(ok.edits[0].rating.better, "new");
+  assert.equal(ok.edits[0].claims[0].quote, claims[0].quote);
+  // Saying "accept" isn't enough. Each claim needs a real quote.
+  assert.equal((await go([{ id: 0, decision: "accept" }])).edits.length, 0);
+  assert.equal((await go([{ id: 0, decision: "accept", claims: [{ ...claims[0], quote: "led a team of 9" }] }])).edits.length, 0);
   assert.equal(ok.edits[0].after, edit.after);
   assert.deepEqual(ok.comparisons.map((c) => [c.topic, !!c.idea]), [["Evaluation", true], ["Number", false]]);
   assert(!ok.sent[1].includes(edit.why));
@@ -769,7 +778,88 @@ test("The review sees no rationale, and only accepted edits remain", async () =>
   assert.match(asked2, /"missing":\["product manager"\]/);
   // A disputed number never reaches new text, whatever the model writes.
   const disputed = [{ fact: "Recovered", status: "different", values: [{ value: "31%" }, { value: "38%" }] }];
-  assert.equal((await go([{ id: 0, decision: "accept" }], disputed)).edits.length, 0);
+  assert.equal((await go([{ id: 0, decision: "accept", claims }], disputed)).edits.length, 0);
+});
+
+/* The rubric */
+// A judge that always knows which text is new, and sees no difference in the control.
+const wording = (input, prefer = (p, side) => /31%/.test(p[side])) =>
+  JSON.parse(input.slice(input.indexOf('{"pairs"'))).pairs.map((p) => ({
+    id: p.id,
+    better: p.A === p.B ? "same" : prefer(p, "A") ? "A" : prefer(p, "B") ? "B" : "same",
+  }));
+test("The wording test swaps the order and distrusts a biased judge", async () => {
+  const add = { ...edit, before: "" };
+  const go = async (judge) => {
+    const sent = [];
+    const r = await R.wordingTest(async (input) => (sent.push(input), { answers: judge(input) }), { edits: [add, edit] });
+    return { r, sent };
+  };
+  for (let i = 0; i < 8; i++) {
+    const { r, sent } = await go(wording);
+    assert.deepEqual(r, [null, "new"]);
+    const [a, b] = sent.map((x) => JSON.parse(x.slice(x.indexOf('{"pairs"'))).pairs[0]);
+    assert.deepEqual([a.A, a.B], [b.B, b.A]);
+    assert(!sent.some((x) => /"(new|old|before|after|control)"/.test(x)));
+  }
+  const always = (x) => wording(x).map((y) => ({ ...y, better: "A" }));
+  assert.equal((await go(always)).r[1], "unreliable");
+  const first = (x) => wording(x).map((y) => ({ ...y, better: y.better === "same" ? "same" : "A" }));
+  assert.equal((await go(first)).r[1], "mixed");
+  assert.equal((await go((x) => wording(x, (p, side) => !/31%/.test(p[side])))).r[1], "old");
+  assert.equal((await go(() => [])).r[1], "unreliable");
+});
+test("Priority follows the comparison, and confidence needs separate signals", () => {
+  const e = { ...edit, platform: "Website", evidence: [{ quote: "x", platform: "Website" }] };
+  const fit = (you) => ({ requirements: [{ requirement: "measure retrieval coverage", you, others: 2 }] });
+  const words = { words: [{ phrase: "retrieval system", times: 3, on: [] }] };
+  const rate = (x, y = {}) => R.rate({ ...e, ...y }, x);
+  assert.equal(rate({ fit: fit("partial") }).priority, 2);
+  assert.equal(rate({ fit: fit("none") }).priority, 2);
+  assert.equal(rate({ fit: fit("strong") }).priority, 4);
+  assert.equal(rate({ fit: fit("strong") }, { evidence: [{ quote: "x", platform: "LinkedIn" }] }).priority, 3);
+  assert.equal(rate({ fit: fit("strong"), looked: words }).priority, 3);
+  assert.equal(rate({}).compared, false);
+  const c = (x) => rate(x).confidence;
+  assert.equal(c({ fit: fit("strong") }), 1);
+  assert.equal(c({ fit: fit("partial") }), 1); // one signal isn't agreement
+  assert.equal(c({ fit: fit("partial"), looked: words }), 2);
+  assert.equal(c({ fit: fit("strong"), better: "new" }), 2);
+  assert.equal(c({ fit: fit("partial"), looked: words, better: "new" }), 3);
+  assert.equal(c({ fit: fit("partial"), looked: words, better: "old" }), 1);
+  assert.equal(c({ fit: fit("partial"), looked: words, better: "unreliable" }), 2);
+  assert.equal(rate({ here: "Retrieval", reasons: ["Built retrieval tools", "Retrieval work"] }).signals.length, 0);
+  assert.match(rate({ reasons: ["Built retrieval tools", "Retrieval work"] }).signals[0], /“retrieval”.*2 people/);
+});
+test("Fixes share one order, without repeats", () => {
+  const e = (id, priority, confidence, more) => ({ id, platform: "GitHub", location: "Profile bio", why: id, after: "x", rating: { priority, confidence }, ...more });
+  const problems = [
+    { title: "GitHub has no bio", group: "who" },
+    { title: "The page tells search engines to leave it out", group: "reach" },
+    { title: "Links on your homepage lead to missing pages", group: "reach" },
+  ];
+  const facts = [{ fact: "Dates", status: "different" }, { fact: "Title", status: "different" }, { fact: "Name", status: "same" }];
+  assert.deepEqual(R.ranked({ edits: null, facts: null }), []);
+  const go = (edits, missed) => R.ranked({ edits, facts, problems, missed }).map((x) => x.title);
+  assert.deepEqual(go([e("bio", 3, 2), e("gap", 2, 1, { location: "README" })]), [
+    "Your pages disagree on: Dates, Title",
+    "The page tells search engines to leave it out",
+    "GitHub: gap",
+    "Links on your homepage lead to missing pages",
+    "GitHub: bio",
+  ]);
+  // Once an edit is dismissed, the problem it covered comes back.
+  assert(go([e("bio", 3, 2, { dismissed: { why: "voice" } })]).includes("GitHub has no bio"));
+  assert.equal(go([e("done", 2, 3, { done: "2026" })]).some((x) => /done/.test(x)), false);
+  const two = [e("site", 2, 2), e("li", 2, 2, { platform: "LinkedIn", location: "About" })];
+  assert.equal(go(two, { exa: true })[2], "LinkedIn: li");
+  assert.deepEqual(R.record([e("a", 2, 3, { done: "x" }), e("b", 2, 3, { dismissed: { why: "voice" } }), e("c", 2, 1)]), [{ confidence: 3, used: 1, of: 2 }]);
+});
+test("Every eval case passes the code checks, so only the review can catch it", () => {
+  const { job, sources, cases } = require("./eval/cases.json");
+  assert.equal(cases.length, 24);
+  assert.equal(cases.filter((c) => c.mistake).length, 12);
+  for (const c of cases) assert.equal(A.checkEdits([{ ...c, why: "x" }], sources, job).length, 1, c.id);
 });
 
 /* Exa on its own */

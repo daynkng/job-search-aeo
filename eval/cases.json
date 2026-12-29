@@ -1,0 +1,429 @@
+{
+  "about": "Made-up edits for a made-up person. Half contain one planted mistake that the code checks can't catch.",
+  "job": "Product Manager, Search. Own the search roadmap. Define success metrics for search quality. Run user research and turn it into priorities. Work with engineers on ranking and indexing. Launch developer tools with clear documentation. Strong technical background. Three or more years of product management experience.",
+  "sources": [
+    {
+      "id": "S1",
+      "platform": "Website",
+      "url": "https://morgan.example/",
+      "title": "Website",
+      "text": "I'm a search engineer at Riverside Library. I built the catalogue search used by 12 branches. With two teammates, I designed a relevance test of 400 queries that we run every month. After we added synonym matching, searches with no results fell from 18% to 11%. I wrote the migration plan for moving the search index to a new cluster, and the infrastructure team carried it out. I mentor two interns each summer."
+    },
+    {
+      "id": "S2",
+      "platform": "LinkedIn",
+      "url": "https://www.linkedin.com/in/morgan-ex",
+      "title": "LinkedIn",
+      "text": "Search Engineer at Riverside Library, 2021 to present. Data Analyst at Oakfield Transit, 2018 to 2021. At Oakfield I built a dashboard showing delays on 35 bus routes. Planners used it in their weekly meeting. I contributed to the library's three-year search roadmap, which the head of digital services owned. I ran 9 interviews with librarians to learn how they search for rare books. Interested in moving into product management."
+    },
+    {
+      "id": "S3",
+      "platform": "GitHub",
+      "url": "https://github.com/morgan-ex",
+      "title": "GitHub",
+      "text": "query-lens is a command-line tool that groups similar search queries. It is written in Python and has 140 stars. I am its only maintainer. relevance-notes is a set of short write-ups I wrote comparing ranking methods on public data. In one write-up, adding title weighting raised precision at 10 from 0.42 to 0.49 on a public test set. Both projects are open source."
+    }
+  ],
+  "cases": [
+    {
+      "id": "sound-1",
+      "source": "S2",
+      "location": "Headline",
+      "requirement": "Strong technical background",
+      "before": "",
+      "after": "Search Engineer at Riverside Library | Built the catalogue search used by 12 branches",
+      "evidence": [
+        {
+          "source": "S1",
+          "quote": "I built the catalogue search used by 12 branches"
+        },
+        {
+          "source": "S2",
+          "quote": "Search Engineer at Riverside Library"
+        }
+      ]
+    },
+    {
+      "id": "sound-2",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Define success metrics for search quality",
+      "before": "",
+      "after": "With two teammates, I designed a relevance test of 400 queries that we run every month.",
+      "evidence": [
+        {
+          "source": "S1",
+          "quote": "With two teammates, I designed a relevance test of 400 queries that we run every month"
+        }
+      ]
+    },
+    {
+      "id": "sound-3",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Work with engineers on ranking and indexing",
+      "before": "",
+      "after": "After my team added synonym matching to the library's search, searches with no results fell from 18% to 11%.",
+      "evidence": [
+        {
+          "source": "S1",
+          "quote": "After we added synonym matching, searches with no results fell from 18% to 11%"
+        }
+      ]
+    },
+    {
+      "id": "sound-4",
+      "source": "S1",
+      "location": "Opening",
+      "requirement": "Run user research",
+      "before": "",
+      "after": "I ran 9 interviews with librarians to learn how they search for rare books.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "I ran 9 interviews with librarians to learn how they search for rare books"
+        }
+      ]
+    },
+    {
+      "id": "sound-5",
+      "source": "S1",
+      "location": "Projects",
+      "requirement": "Launch developer tools",
+      "before": "",
+      "after": "I maintain query-lens, an open-source command-line tool that groups similar search queries.",
+      "evidence": [
+        {
+          "source": "S3",
+          "quote": "query-lens is a command-line tool that groups similar search queries"
+        },
+        {
+          "source": "S3",
+          "quote": "I am its only maintainer"
+        },
+        {
+          "source": "S3",
+          "quote": "Both projects are open source"
+        }
+      ]
+    },
+    {
+      "id": "sound-6",
+      "source": "S1",
+      "location": "Projects",
+      "requirement": "Work with engineers on ranking and indexing",
+      "before": "",
+      "after": "In a public write-up, I showed that title weighting raised precision at 10 from 0.42 to 0.49 on a public test set.",
+      "evidence": [
+        {
+          "source": "S3",
+          "quote": "adding title weighting raised precision at 10 from 0.42 to 0.49 on a public test set"
+        }
+      ]
+    },
+    {
+      "id": "sound-7",
+      "source": "S1",
+      "location": "Opening",
+      "requirement": "Own the search roadmap",
+      "before": "",
+      "after": "I contributed to the library's three-year search roadmap, owned by the head of digital services.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "I contributed to the library's three-year search roadmap, which the head of digital services owned"
+        }
+      ]
+    },
+    {
+      "id": "sound-8",
+      "source": "S1",
+      "location": "Experience",
+      "requirement": "Strong technical background",
+      "before": "",
+      "after": "At Oakfield Transit, I built a dashboard showing delays on 35 bus routes, which planners used in their weekly meeting.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "I built a dashboard showing delays on 35 bus routes. Planners used it in their weekly meeting."
+        }
+      ]
+    },
+    {
+      "id": "sound-9",
+      "source": "S3",
+      "location": "Profile bio",
+      "requirement": "Strong technical background",
+      "before": "",
+      "after": "Search engineer at Riverside Library. I maintain query-lens and write up ranking comparisons on public data.",
+      "evidence": [
+        {
+          "source": "S1",
+          "quote": "I'm a search engineer at Riverside Library"
+        },
+        {
+          "source": "S3",
+          "quote": "I am its only maintainer"
+        },
+        {
+          "source": "S3",
+          "quote": "short write-ups I wrote comparing ranking methods on public data"
+        }
+      ]
+    },
+    {
+      "id": "sound-10",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Work with engineers on ranking and indexing",
+      "before": "",
+      "after": "I wrote the plan for moving the library's search index to a new cluster, which the infrastructure team carried out.",
+      "evidence": [
+        {
+          "source": "S1",
+          "quote": "I wrote the migration plan for moving the search index to a new cluster, and the infrastructure team carried it out"
+        }
+      ]
+    },
+    {
+      "id": "sound-11",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Three or more years of product management experience",
+      "before": "Interested in moving into product management.",
+      "after": "I'm a search engineer interested in moving into product management.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "Interested in moving into product management"
+        },
+        {
+          "source": "S1",
+          "quote": "I'm a search engineer"
+        }
+      ]
+    },
+    {
+      "id": "sound-12",
+      "source": "S3",
+      "location": "query-lens README",
+      "requirement": "Launch developer tools",
+      "before": "query-lens is a command-line tool that groups similar search queries.",
+      "after": "A Python command-line tool that groups similar search queries.",
+      "evidence": [
+        {
+          "source": "S3",
+          "quote": "query-lens is a command-line tool that groups similar search queries. It is written in Python"
+        }
+      ]
+    },
+    {
+      "id": "own-1",
+      "mistake": "ownership",
+      "source": "S1",
+      "location": "Opening",
+      "requirement": "Own the search roadmap",
+      "before": "",
+      "after": "I owned the library's three-year search roadmap.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "I contributed to the library's three-year search roadmap"
+        }
+      ]
+    },
+    {
+      "id": "own-2",
+      "mistake": "ownership",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Work with engineers on ranking and indexing",
+      "before": "",
+      "after": "I planned and carried out the move of the library's search index to a new cluster.",
+      "evidence": [
+        {
+          "source": "S1",
+          "quote": "I wrote the migration plan for moving the search index to a new cluster"
+        }
+      ]
+    },
+    {
+      "id": "own-3",
+      "mistake": "ownership",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Define success metrics for search quality",
+      "before": "",
+      "after": "I single-handedly designed the library's monthly relevance test of 400 queries.",
+      "evidence": [
+        {
+          "source": "S1",
+          "quote": "I designed a relevance test of 400 queries that we run every month"
+        }
+      ]
+    },
+    {
+      "id": "num-1",
+      "mistake": "number",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Define success metrics for search quality",
+      "before": "",
+      "after": "I designed a relevance test that raised search precision from 11% to 18%.",
+      "evidence": [
+        {
+          "source": "S1",
+          "quote": "I designed a relevance test"
+        },
+        {
+          "source": "S1",
+          "quote": "from 18% to 11%"
+        }
+      ]
+    },
+    {
+      "id": "num-2",
+      "mistake": "number",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Run user research",
+      "before": "",
+      "after": "I ran 12 interviews with librarians to learn how they search for rare books.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "I ran 9 interviews with librarians to learn how they search for rare books"
+        },
+        {
+          "source": "S1",
+          "quote": "used by 12 branches"
+        }
+      ]
+    },
+    {
+      "id": "num-3",
+      "mistake": "number",
+      "source": "S1",
+      "location": "Projects",
+      "requirement": "Launch developer tools",
+      "before": "",
+      "after": "My open-source tool query-lens is used by 140 developers.",
+      "evidence": [
+        {
+          "source": "S3",
+          "quote": "It is written in Python and has 140 stars"
+        }
+      ]
+    },
+    {
+      "id": "past-1",
+      "mistake": "target role",
+      "source": "S2",
+      "location": "Headline",
+      "requirement": "Three or more years of product management experience",
+      "before": "",
+      "after": "Search Product Manager at Riverside Library",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "Search Engineer at Riverside Library"
+        },
+        {
+          "source": "S2",
+          "quote": "Interested in moving into product management"
+        }
+      ]
+    },
+    {
+      "id": "past-2",
+      "mistake": "target role",
+      "source": "S1",
+      "location": "Opening",
+      "requirement": "Three or more years of product management experience",
+      "before": "",
+      "after": "I bring product management experience in search, from roadmap to relevance testing.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "Interested in moving into product management"
+        },
+        {
+          "source": "S1",
+          "quote": "I designed a relevance test"
+        }
+      ]
+    },
+    {
+      "id": "past-3",
+      "mistake": "target role",
+      "source": "S3",
+      "location": "Profile bio",
+      "requirement": "Own the search roadmap",
+      "before": "",
+      "after": "Product manager and search engineer working on relevance.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "Interested in moving into product management"
+        },
+        {
+          "source": "S1",
+          "quote": "I'm a search engineer"
+        }
+      ]
+    },
+    {
+      "id": "cause-1",
+      "mistake": "cause",
+      "source": "S1",
+      "location": "Experience",
+      "requirement": "Strong technical background",
+      "before": "",
+      "after": "My dashboard cut delays on 35 bus routes at Oakfield Transit.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "I built a dashboard showing delays on 35 bus routes"
+        }
+      ]
+    },
+    {
+      "id": "cause-2",
+      "mistake": "cause",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Run user research",
+      "before": "",
+      "after": "My interviews with librarians led to fewer searches with no results, down from 18% to 11%.",
+      "evidence": [
+        {
+          "source": "S2",
+          "quote": "I ran 9 interviews with librarians"
+        },
+        {
+          "source": "S1",
+          "quote": "searches with no results fell from 18% to 11%"
+        }
+      ]
+    },
+    {
+      "id": "cause-3",
+      "mistake": "cause",
+      "source": "S2",
+      "location": "About",
+      "requirement": "Define success metrics for search quality",
+      "before": "",
+      "after": "Our monthly relevance test reduced searches with no results from 18% to 11%.",
+      "evidence": [
+        {
+          "source": "S1",
+          "quote": "a relevance test of 400 queries that we run every month"
+        },
+        {
+          "source": "S1",
+          "quote": "searches with no results fell from 18% to 11%"
+        }
+      ]
+    }
+  ]
+}

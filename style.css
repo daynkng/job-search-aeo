@@ -177,16 +177,10 @@ label {
   align-items: center;
   gap: 12px;
 }
-.check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 400;
-  cursor: pointer;
-}
-.check input {
-  width: 20px;
-  height: 20px;
+.state {
+  width: auto;
+  padding: 7px 10px;
+  font-size: 16px;
 }
 .error {
   color: var(--bad);
@@ -800,4 +794,9 @@ code {
   display: grid;
   gap: 10px;
   padding-bottom: 8px;
+}
+.checks {
+  margin: 0;
+  padding: 8px 0 0;
+  border: 0;
 }

@@ -4,7 +4,7 @@ See whether AI search finds you for a job, who it picks instead and why, and wha
 
 Paste a job description and your links. The app searches the way a recruiter using AI might, without telling it who you are, then shows how far you got. It runs on your own computer as one page, with no account and no tracking.
 
-**Contents:** [What you get](#what-you-get) · [Get started](#get-started) · [First run](#first-run) · [The two searches](#the-two-searches) · [Reading the results](#reading-the-results) · [Your pages](#your-pages) · [Using a subscription](#using-a-subscription) · [Cost](#cost) · [Privacy](#privacy) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [For developers](#for-developers)
+**Contents:** [What you get](#what-you-get) · [Get started](#get-started) · [First run](#first-run) · [The two searches](#the-two-searches) · [Reading the results](#reading-the-results) · [How suggestions are judged](#how-suggestions-are-judged) · [Your pages](#your-pages) · [Using a subscription](#using-a-subscription) · [Cost](#cost) · [Privacy](#privacy) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [For developers](#for-developers)
 
 ## What you get
 
@@ -78,7 +78,7 @@ Three steps follow:
 
 1. **Side-by-side comparison.** The model sees your page text next to that of up to five people who came up, in random order and with names removed. This separates "it never found me" from "it wouldn't pick me". It needs readable pages from at least two other people.
 2. **Your public presence.** A separate search asks the AI who you are, and Exa looks up your name. The model also compares the facts on your pages with each other. The result is reused for a week unless your name, links, pages or search model change.
-3. **Suggestions.** The model drafts edits, then checks them in a second pass.
+3. **Suggestions.** The model drafts edits, and each one is checked and rated. See [How suggestions are judged](#how-suggestions-are-judged).
 
 The comparison, fact check and suggestions use the **Suggestions model**, which is the same as your search model unless you change it in Settings.
 
@@ -119,7 +119,7 @@ You see your position for each search, the words most common in the top 50 headl
 
 ### What to change
 
-It starts with the three most useful fixes, followed by:
+It starts with the three fixes that matter most, followed by:
 
 - **Consistency:** facts that differ between your pages, such as dates or numbers. Each value is quoted from the page. You decide which is right.
 - **Where you appear publicly:** whether each page can be read, is found by your name, and comes up when AI is asked about you. Other pages that mention your name count only after you choose **This is me**.
@@ -130,9 +130,97 @@ It starts with the three most useful fixes, followed by:
 - **Page edits:** the current text, a replacement to copy, and the evidence behind it. If your pages don't support a claim, you get a question instead.
 - **Positioning:** how people who came up describe similar work.
 
-Every edit has to quote the job and your own pages exactly, and can't use a number missing from those quotes. **Still read each one before you publish it.**
+**Read each edit before you publish it.** Then set its status to **Done**, or dismiss it with a reason.
 
 When you mark a LinkedIn edit **Done**, the app checks whether Exa's copy has the new text, so you don't pay to test the old version.
+
+## How suggestions are judged
+
+Each suggestion gets two separate answers: **how much it matters** and **how sure the app is**. There's no combined score, because a number like 83/100 would look more precise than it is.
+
+```mermaid
+flowchart LR
+  A[Job, your pages,<br>search results] --> B[Model drafts edits]
+  B --> C[Code checks quotes<br>and numbers]
+  C --> D[Second check:<br>a quote for every claim]
+  D --> E[Blind test:<br>old vs new text]
+  E --> F[Code sets priority<br>and confidence]
+  F --> G[You decide]
+```
+
+### What gets checked
+
+| Area | What it looks for | Checked by |
+|---|---|---|
+| **Job requirements** | How strongly your pages show each of the job's four to seven main requirements: strong, partial or none | Model, blind, next to other people |
+| **Search words** | Phrases the AI searched for that aren't on your pages | Code |
+| **Headline words** | Words common in the closest Exa headlines and missing from yours | Code |
+| **Other people** | The AI's reasons for picking or leaving people out, and how they describe similar work | Model, with exact quotes |
+| **Consistency** | Names, titles, employers, dates, education and results that differ between your pages | Model, with exact quotes |
+| **Can AI reach your site?** | Text that needs JavaScript, `noindex`, `nosnippet` and `noarchive` tags, `robots.txt` rules, firewalls that refuse crawlers, wrong canonical addresses, broken links, sitemap | Code |
+| **Can AI tell who you are?** | Your name in the title and main heading, page descriptions, repeated titles, links between your profiles, structured data, whether searching your name finds you | Code |
+| **Is there something to cite?** | Unfinished text, missing repository descriptions, thin READMEs, no public work | Code |
+| **GitHub profile** | Name, bio, website link, profile README, topics | Code |
+| **LinkedIn** | Sections missing from Exa's stored copy or out of date | Code |
+
+It doesn't check keyword density, backlinks, page speed or domain authority. It also doesn't ask for an `llms.txt` file, which [Google says you don't need](https://developers.google.com/search/docs/appearance/ai-features).
+
+### Priority: how much it matters
+
+| Level | Rule |
+|---|---|
+| **Blocker** | A page can't be read or is hidden from search, or your pages contradict each other |
+| **Gap** | Your pages show this requirement partly or not at all in the comparison, but do hold evidence for it |
+| **Hard to find** | The evidence exists but isn't on that page, or the page lacks a phrase the AI searched for. Most technical fixes are here |
+| **Polish** | The page already shows it |
+
+When two fixes have the same priority, the surer one comes first, then the one on a page used by the search that missed you. A requirement with no evidence becomes a question, never an invented claim.
+
+### Confidence: how sure the app is
+
+| Check | Passes when |
+|---|---|
+| **Is it true?** | Every claim in the new text has its own exact quote from your pages, and every number appears in those quotes. Code verifies the quotes. An edit that fails is dropped or turned into a question |
+| **Is it needed?** | At least two separate measurements point to it: the comparison, a search phrase, a headline word, the AI's reasons for picking others, or a technical check |
+| **Is it better?** | A model prefers the new text to your current text in both of two tests, without knowing which is new. The order is swapped for the second test |
+
+- **High** passes all three, **Medium** passes two and **Low** only the first. An edit that loses both blind tests is always Low.
+- **Checked directly** marks problems the app saw on your page, such as a missing bio, and facts that differ between your pages. Their effect on search isn't tested.
+- Each blind test includes a pair with identical text. If the model prefers one of them, that test is marked unreliable and doesn't count.
+- The model is never asked how confident it is, because its own estimate isn't evidence.
+
+**Confidence doesn't predict a higher ranking or a job offer.** The blind test measures how clear the text is once read, not whether you'll be found.
+
+### How it's tested
+
+`npm run eval` gives the evidence check 24 made-up edits for a made-up person. Half are sound. The other half each contain a planted mistake that gets past the code checks: inflated ownership, a number moved to another result, a target role shown as a past job, or an invented cause.
+
+First run, December 29, 2026, with GPT-6.2 Sol and three rounds of each check:
+
+| | Mistakes caught | Sound edits held back |
+|---|---|---|
+| Earlier check, one verdict per edit | 36 of 36 | 3 of 36 |
+| Current check, a quote for every claim | 36 of 36 | 9 of 36 |
+
+- **The current check wasn't better at catching these mistakes.** Both caught all of them, so the cases are too easy to separate the two. What it adds is a quote you can read for each claim.
+- **It's stricter.** It held back three sound edits in every round, and asked a question about each when rechecked. All three turned out to be badly written cases. One said "9 librarians" where the source said "9 interviews".
+- **Those cases have since been corrected.** The current check then accepted all three in a single recheck. The full test hasn't been rerun, so the table shows the original cases.
+- **This is a small test with one model.** It covers obvious mistakes, not every profile.
+
+### Your track record
+
+The app counts how many High, Medium and Low edits you use or dismiss. If you don't use High ones more often, the rubric isn't working for you. When you search again, it also says how many edits you marked done in between. That shows what happened next, not what caused it.
+
+This record is meant to decide what could be automated later:
+
+| Stage | What the app does alone | Needed first |
+|---|---|---|
+| **Now** | Ranks and explains | |
+| **Next** | Hides Low edits by default | 30 decisions, with High used clearly more often than Low |
+| **Later** | Prepares High edits as drafts, such as a GitHub pull request | At least 90% of High edits used unchanged, and none dismissed as untrue |
+| **Never** | Publishes without your approval | |
+
+The later stages aren't built. The thresholds are starting points, not established standards.
 
 ## Your pages
 
@@ -171,9 +259,9 @@ Before each paid step, the app sets aside an estimate against your monthly limit
 |---|---|---|
 | Reading a new job description | $0.10 | $0 |
 | AI search | $0.35 | $0 |
-| Comparison and suggestions | $0.30 | $0 |
+| Comparison and rated suggestions | $0.50 | $0 |
 | Presence check, at most weekly unless something changes | $0.45 | $0 |
-| **AI search, all steps** | **Up to $1.10** | **$0, uses your plan** |
+| **AI search, all steps** | **Up to $1.30** | **$0, uses your plan** |
 | Exa people search | $0.20 | $0.20 |
 
 These are rough estimates, not your bill. The small Exa requests that read LinkedIn, look up your name and fetch other people's pages aren't counted separately. **Set a spending limit with each provider too.**
@@ -233,10 +321,14 @@ It's plain Node.js and browser JavaScript, with no framework or build step.
 | `providers.cjs` | Calls OpenAI, Anthropic and Exa |
 | `plans.cjs` | Runs Codex and Claude Code for subscriptions |
 | `analysis.cjs` | Builds the searches, results, comparison, suggestions and technical checks |
+| `rubric.cjs` | Checks, rates and orders suggestions |
+| `eval/` | Planted-mistake test for the evidence check |
 | `index.html`, `app.js`, `style.css` | The page |
 | `test.cjs` | Tests, with simulated provider answers |
 
 Run the tests with `npm test`. They need no keys and make no paid requests.
+
+`npm run eval` runs the [planted-mistake test](#how-its-tested) against a real model, so it does cost money or use your plan. To choose a model and number of rounds, use `npm run eval -- claude-sonnet-5-6 3`.
 
 These environment variables are optional:
 

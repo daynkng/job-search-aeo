@@ -138,7 +138,7 @@ function setup() {
   const intro = S.job || hasKeys()
     ? ""
     : `<div class="intro"><p>See whether AI search finds you for a job, who it picks instead, and what to change on your pages.</p>
-      <p>To run it, choose one in Settings:</p><ul><li><strong>An API key</strong> from OpenAI or Anthropic. You pay for each search, up to about $1.10.</li><li><strong>Your ChatGPT or Claude plan</strong>, through Codex or Claude Code on this computer. Searches count toward your plan’s limits.</li></ul>
+      <p>To run it, choose one in Settings:</p><ul><li><strong>An API key</strong> from OpenAI or Anthropic. You pay for each search, up to about $1.30.</li><li><strong>Your ChatGPT or Claude plan</strong>, through Codex or Claude Code on this computer. Searches count toward your plan’s limits.</li></ul>
       <p>An Exa key is optional. It adds people search and reads LinkedIn. Everything you enter is saved on this computer.</p></div>`;
   return `<section class="setup"><h2>Your profile and the job</h2>${intro}<form id="profile">
     <div class="pair"><label>Your full name<input name="name" required autocomplete="name" value="${esc(typed("name", S.profile.name))}"></label>
@@ -204,7 +204,7 @@ function since(now, before) {
 const missingAdvice = (run) =>
   run.advice || run.legacy
     ? ""
-    : `<div class="actions"><button type="button" class="primary" data-do="advise">Compare and write suggestions</button></div><p class="error" role="alert"></p>`;
+    : `<div class="actions"><button type="button" class="primary" data-do="advise">Compare and write suggestions</button></div><p class="error" id="advise-error" role="alert"></p>`;
 
 /* The two searches, side by side */
 const jdRow = (x) => x?.rows.find((r) => r.kind === "jd");
@@ -236,7 +236,7 @@ function cards(run) {
     asks: "Would AI find you and pick you?",
     status: run.legacy ? stages[run.overview.best || "failed"] : [stages[s.stage][0] + (s.position ? " #" + s.position : ""), stages[s.stage][1]],
     text:
-      esc(run.legacy ? "Best of three older queries." : [explain(s), since(s, run.previous?.stages[0])].filter(Boolean).join(" ")) +
+      esc(run.legacy ? "Best of three older queries." : [explain(s), since(s, run.previous?.stages[0]), run.previous?.edits && `You marked ${plural(run.previous.edits, "edit")} done in between.`].filter(Boolean).join(" ")) +
       (o ? ` ${esc(provider(o.model))}, same job: ${stages[o.best][0].toLowerCase()} (${esc(day(o.time))}).` : ""),
     reads: "Web pages it finds by searching: sites, articles, talks and profiles",
     decides: "Its own judgment, after comparing people",
@@ -431,15 +431,21 @@ function recheck() {
   }[r.state];
   return `</p><p class="recheck">${pill(tone, title + ".")} ${text}`;
 }
-// The most useful fix of each kind, before a second of the same kind.
-function fixes(run) {
-  const kinds = [
-    (S.presence?.facts || []).filter((f) => f.status === "different").map((f) => "Your pages disagree on: " + f.fact),
-    S.checks.problems.map((p) => p.title),
-    (run.advice?.edits || []).filter((x) => x.after && !x.done).map((x) => x.platform + ": " + x.why),
-  ];
-  return [0, 1, 2].flatMap((i) => kinds.map((k) => k[i])).filter(Boolean).slice(0, 3);
-}
+const choices = { todo: "To do", done: "Done", untrue: "Dismiss: not true", voice: "Dismiss: not my voice", useless: "Dismiss: not useful" };
+const priorities = { 1: "Blocker", 2: "Gap", 3: "Hard to find", 4: "Polish" };
+const confidences = { 1: "Low confidence", 2: "Medium confidence", 3: "High confidence", 4: "Checked directly" };
+const judged = (x) => `${priorities[x.priority]}, ${confidences[x.confidence].toLowerCase()}`;
+const tested = {
+  new: "Yes. A blind test preferred it over your current text both times.",
+  old: "No. A blind test preferred your current text both times.",
+  mixed: "Unclear. The two blind tests disagreed.",
+  same: "No clear difference in two blind tests.",
+  unreliable: "Unknown. The blind test wasn’t reliable this time.",
+};
+const reasoning = (e) => `<details data-fold="why-${e.id}" ${open.has("why-" + e.id) ? "open" : ""}><summary>${judged(e.rating)}</summary><dl class="checks">
+  <dt>Is it true?</dt><dd>Yes. ${e.claims.length === 1 ? "Its one claim has a quote" : `Each of its ${e.claims.length} claims has a quote`} from your pages.${more("quotes-" + e.id, "See the quotes", `<ul>${e.claims.map((c) => `<li>${esc(c.claim)}: “${esc(c.quote)}”</li>`).join("")}</ul>`)}</dd>
+  <dt>Is it needed?</dt><dd>${["No measurement says so.", "One measurement says so.", ""][Math.min(e.rating.signals.length, 2)] || plural(e.rating.signals.length, "measurement") + " say so."}${e.rating.compared ? "" : " This requirement wasn’t part of the comparison."}${e.rating.signals.length ? `<ul>${e.rating.signals.map((x) => `<li>${esc(x)}.</li>`).join("")}</ul>` : ""}</dd>
+  <dt>Is it better?</dt><dd>${tested[e.rating.better] || "Not tested. There’s no current text to compare it with."}</dd></dl></details>`;
 function consistency(p) {
   const status = { different: ["Different", "bad"], same: ["Same", "good"], one: ["Only on one page", "mid"] };
   const order = ["different", "one", "same"];
@@ -503,31 +509,49 @@ function technical() {
 }
 function change(run) {
   const a = run.advice,
-    top = fixes(run);
-  const head = `${top.length ? `<h2>Fix these first</h2><ol class="top">${top.map((t) => `<li>${esc(t)}</li>`).join("")}</ol>` : ""}
+    top = run.ranked;
+  const head = `${top.length ? `<h2>Fix these first</h2><ol class="top">${top.map((t) => `<li>${esc(t.title)}<small>${judged(t)}</small></li>`).join("")}</ol>` : ""}
     ${S.presence ? consistency(S.presence) + presence(S.presence) : "<h2>Consistency and public presence</h2><p>Search again to compare your pages with each other and see where you appear.</p>"}
     <h2>More detail</h2>`;
   if (!a) return `${head}<div>${technical()}</div>${run.legacy ? "<p>Search again to get page edits.</p>" : missingAdvice(run)}`;
+  const old = a.edits.some((e) => e.after && !e.rating);
   const edits = a.edits.map(
     (e) =>
-      `<article class="${e.done ? "done" : ""}"><h3>${esc(e.why)}</h3><small>${link(e.url, e.platform + ": " + short(e.url))}, ${esc(e.location)}</small>
+      `<article class="${e.done || e.dismissed ? "done" : ""}"><h3>${esc(e.why)}</h3><small>${link(e.url, e.platform + ": " + short(e.url))}, ${esc(e.location)}</small>
       ${e.before ? `<h4>Now</h4><blockquote>${esc(e.before)}</blockquote>` : ""}
       ${e.after ? `<h4>${e.before ? "Change to" : "Add"}</h4><blockquote class="new">${esc(e.after)}</blockquote>` : `<h4>Answer this first</h4><p>${esc(e.question)}</p>`}
       <p>The job asks for: “${esc(e.requirement)}”</p>
-      <div class="actions">${e.after ? `<button type="button" data-do="copy" data-id="${e.id}">Copy</button>` : ""}<label class="check"><input type="checkbox" data-done="${e.id}" ${e.done ? "checked" : ""}> Done${e.done ? " " + esc(day(e.done)) : ""}</label></div></article>`,
+      ${e.rating ? reasoning(e) : ""}
+      <div class="actions">${e.after ? `<button type="button" data-do="copy" data-id="${e.id}">Copy</button>` : ""}<select class="state" aria-label="Status" data-edit="${e.id}">${Object.entries(choices).map(([k, v]) => `<option value="${k}" ${k === (e.done ? "done" : e.dismissed?.why || "todo") ? "selected" : ""}>${v}${k === "done" && e.done ? " " + esc(day(e.done)) : ""}</option>`).join("")}</select></div></article>`,
   );
   const places = run.places || [];
   const refs = (a.comparisons || []).map(
     (c) =>
       `<article><h3>${esc(c.topic)}</h3><div class="pair"><div><small>${link(c.url, c.name || short(c.url))}</small><blockquote>${esc(c.theirs)}</blockquote></div><div><small>You</small><blockquote>${c.yours ? esc(c.yours) : "Nothing comparable on your pages"}</blockquote></div></div><p>${esc(c.difference)}</p>${c.idea ? `<p><strong>Try:</strong> ${esc(c.idea)}</p>` : ""}</article>`,
   );
-  const toMake = a.edits.filter((e) => e.after && !e.done).length,
-    asks = a.edits.filter((e) => !e.after && !e.done).length;
+  const toMake = a.edits.filter((e) => e.after && !e.done && !e.dismissed).length,
+    asks = a.edits.filter((e) => !e.after && !e.done && !e.dismissed).length;
   return `${head}<div>${technical()}
-    ${fold("edits", "Page edits", `${plural(toMake, "edit")} to make, ${plural(asks, "question")}`, `<div class="stack"><p>Written by ${esc(label(a.model || run.model))} from the job, your pages and the people who came up. It then checks each edit against your own words a second time.</p>${edits.join("") || "<p>No edit passed the evidence check.</p>"}</div>`)}
+    ${fold("edits", "Page edits", `${plural(toMake, "edit")} to make, ${plural(asks, "question")}`, `<div class="stack"><p>Written by ${esc(label(a.model || run.model))} from the job, your pages and the people who came up.${old ? " These are from before suggestions were rated." : ""}</p>${old ? `<div class="actions"><button type="button" data-do="advise">Write rated suggestions<span class="cost">${price(S.adviceCost, writer())}</span></button></div><p class="error" id="advise-error" role="alert"></p>` : ""}${track()}${edits.join("") || "<p>No edit passed the evidence check.</p>"}</div>`)}
     ${fold("positioning", "Positioning", plural(refs.length, "comparison") + " with people who came up", `<div class="stack">${places.length ? `<h3>Where AI search found the others</h3>${table(["Kind of page", "People", "You"], places.map((p) => [esc(p.place), p.people, p.you ? pill("good", "Came up") : pill("bad", "Didn’t come up")]))}` : ""}
-    ${refs.length ? `<h3>How they describe similar work</h3>${refs.join("")}` : "<p>No supported comparison with other people for this search.</p>"}</div>`)}</div>`;
+    ${refs.length ? `<h3>How they describe similar work</h3>${refs.join("")}` : "<p>No supported comparison with other people for this search.</p>"}</div>`)}
+    ${basis()}</div>`;
 }
+
+// What suggestions are based on, in one place.
+const basis = () =>
+  fold("basis", "What gets checked", "How suggestions are found and judged", `<div class="stack"><ul>
+    <li><strong>Evidence:</strong> how your pages compare on the job’s main requirements.</li>
+    <li><strong>Words:</strong> phrases the AI searched for and words in the closest Exa headlines.</li>
+    <li><strong>Consistency:</strong> names, titles, dates and results that differ between your pages.</li>
+    <li><strong>Technical setup:</strong> crawler access, titles, headings, descriptions, structured data, links and GitHub details.</li>
+    <li><strong>People who came up:</strong> why the AI picked them and how they describe similar work.</li></ul>
+    <p><strong>Priority:</strong> a blocker stops pages being read or makes them contradict each other. A gap is a requirement your pages show weakly. Hard to find means the evidence isn’t on that page. Polish is the rest.</p>
+    <p><strong>Confidence:</strong> high means the edit is true, needed and better. It doesn’t predict a higher ranking. ${link("https://github.com/daynkng/job-search-aeo#how-suggestions-are-judged", "Full checklist")}</p></div>`);
+const track = () => {
+  const said = S.record.map((x) => `${x.used} of ${x.of} ${confidences[x.confidence].split(" ")[0].toLowerCase()}`);
+  return said.length ? `<p>You’ve used ${list(said)}-confidence edits you decided on.</p>` : "";
+};
 
 /* Page */
 const tabs = [
@@ -713,7 +737,7 @@ async function advise(run) {
   );
   if (error) tab = "change";
   render();
-  if (error) fail($("#panel .error"), error);
+  if (error) fail($("#advise-error"), error);
 }
 
 document.addEventListener("submit", async (e) => {
@@ -757,17 +781,17 @@ document.addEventListener("change", async (e) => {
     render();
     $("#run").focus();
   } else if (/^(model|adviceModel)$/.test(e.target.name)) showKey();
-  else if (e.target.dataset.done) {
-    const edit = e.target.dataset.done;
+  else if (e.target.dataset.edit) {
+    const edit = e.target.dataset.edit;
     const error = await send({
       op: "done",
       run: current().id,
       edit,
-      done: e.target.checked,
+      status: e.target.value,
     });
     render();
     if (error) say(error);
-    $(`[data-done="${edit}"]`)?.focus();
+    $(`[data-edit="${edit}"]`)?.focus();
   }
 });
 // "toggle" doesn't bubble, so it is caught on the way down.

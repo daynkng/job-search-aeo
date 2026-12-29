@@ -5,7 +5,8 @@ const http = require("node:http"),
 const Pages = require("./pages.cjs"),
   P = require("./providers.cjs"),
   A = require("./analysis.cjs"),
-  Plans = require("./plans.cjs");
+  Plans = require("./plans.cjs"),
+  Rubric = require("./rubric.cjs");
 const { check, clean } = Pages;
 process.umask(0o077);
 
@@ -75,7 +76,8 @@ const cost = { text: 0.1, search: 0.35, exa: 0.2 };
 // The AI search with everything that follows it, and Exa on top.
 const aiCost = () => onKey(s.model, cost.search) + adviceCost() + (presenceDue() ? presenceCost() : 0);
 const onKey = (model, amount) => (P.onPlan(model) ? 0 : amount);
-const adviceCost = () => onKey(writer(), 3 * cost.text);
+// The comparison, the draft, the evidence review and two rounds of the wording test.
+const adviceCost = () => onKey(writer(), 5 * cost.text);
 // Looking the user up by name and comparing their facts.
 const presenceCost = () =>
   onKey(writer(), cost.text) + (A.onlyFirst(s.profile.name) ? 0 : onKey(s.model, cost.search));
@@ -190,6 +192,7 @@ const stale = () =>
 function view() {
   const found = A.presenceView(s.presence, s.profile, s.pages);
   const runs = s.runs.map(A.normalize);
+  const checksNow = A.allChecks(s.pages, s.profile, found);
   const checks = [
     ...s.quick,
     ...runs
@@ -228,7 +231,8 @@ function view() {
       company: s.job.company || "",
       known: !!s.job.title,
     },
-    checks: A.allChecks(s.pages, s.profile, found),
+    checks: checksNow,
+    record: Rubric.record(s.runs.flatMap((r) => r.advice?.edits || [])),
     runs: runs.map((run, i) => {
       const before = runs.slice(0, i).findLast((r) => A.comparable(r, run));
       const newest = runs.findLast((r) => !r.legacy && r.jd === run.jd) === run;
@@ -255,10 +259,22 @@ function view() {
           best: A.overview(other, s.profile).best || "failed",
         },
         everyone,
+        ranked: Rubric.ranked({
+          edits: run.advice?.edits,
+          facts: found && s.presence.facts,
+          problems: checksNow.problems,
+          missed: { ai: look.best !== "recommended", exa: A.exaFinds(exa) === false },
+        }).slice(0, 3),
         looked: run.looked || { ...A.lookedFor(run, s.pages, s.profile), later: true },
         places: A.places(run, s.profile),
         previous: before && {
           time: before.time,
+          // Edits marked done between the two searches. This is what happened
+          // next, not proof that they caused it.
+          edits: s.runs
+            .filter((r) => r.jd === run.jd)
+            .flatMap((r) => r.advice?.edits || [])
+            .filter((e) => e.done > before.time && e.done < run.time).length,
           stages: before.searches.map((x) => A.stage(x, s.profile)),
         },
       };
@@ -284,6 +300,7 @@ function view() {
         ? s.spend.amount
         : 0,
     aiCost: aiCost(),
+    adviceCost: adviceCost(),
   };
 }
 
@@ -413,8 +430,16 @@ const actions = {
       run.fit = await A.fitCheck(ask, given);
       save();
     }
+    const closest = s.quick.findLast((q) => q.jd === run.jd && q.people?.length);
     run.advice = {
-      ...(await A.suggest(ask, { ...given, fit: run.fit, facts: s.presence?.facts, looked: run.looked })),
+      ...(await A.suggest(ask, {
+        ...given,
+        fit: run.fit,
+        facts: s.presence?.facts,
+        looked: run.looked || A.lookedFor(given.run, s.pages, s.profile),
+        headline: A.headlineWords(closest?.people.map((p) => p.headline) || [], s.pages).words,
+        problems: A.allChecks(s.pages, s.profile, A.presenceView(s.presence, s.profile, s.pages)).problems,
+      })),
       model: writer(),
     };
   },
@@ -423,7 +448,10 @@ const actions = {
       .find((r) => r.id === a.run)
       ?.advice?.edits.find((e) => e.id === a.edit);
     check(edit, "Suggestion not found.");
-    edit.done = a.done ? new Date().toISOString() : null;
+    check(["todo", "done", "untrue", "voice", "useless"].includes(a.status), "Choose a status.");
+    const now = new Date().toISOString();
+    edit.done = a.status === "done" ? now : null;
+    edit.dismissed = ["todo", "done"].includes(a.status) ? null : { why: a.status, time: now };
   },
   // The user may have just installed or signed in to a tool.
   async plans() {

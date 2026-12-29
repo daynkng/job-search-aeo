@@ -5,7 +5,8 @@
   "main": "server.cjs",
   "scripts": {
     "test": "node --test test.cjs",
-    "start": "node server.cjs"
+    "start": "node server.cjs",
+    "eval": "node eval/run.cjs"
   },
   "keywords": [],
   "author": "",
