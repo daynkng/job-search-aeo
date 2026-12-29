@@ -3,14 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Job Search AEO · Candidate visibility</title>
+    <title>Job search visibility</title>
     <link rel="stylesheet" href="/style.css" />
     <script src="/app.js" defer></script>
   </head>
   <body>
-    <aside></aside>
+    <header>
+      <h1>Job search visibility</h1>
+      <button type="button" id="open-settings">Settings</button>
+    </header>
     <main></main>
-    <dialog></dialog>
-    <div id="toast" role="status" hidden></div>
+    <dialog aria-labelledby="settings-title"></dialog>
+    <div id="status" role="status" hidden></div>
   </body>
 </html>

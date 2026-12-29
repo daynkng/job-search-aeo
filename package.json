@@ -1,7 +1,7 @@
 {
   "name": "job-search-aeo",
-  "version": "0.11.0",
-  "description": "",
+  "version": "1.0.0",
+  "description": "See how AI search finds, filters and picks people for a job",
   "main": "server.cjs",
   "scripts": {
     "test": "node --test test.cjs",

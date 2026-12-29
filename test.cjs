@@ -1,2338 +1,815 @@
 const { test } = require("node:test"),
   assert = require("node:assert/strict"),
-  E = require("./engine.cjs");
-const p = { name: "Morgan Example", links: ["https://linkedin.com/in/example/"] },
-  k = { ai: "sk-" + "x".repeat(32), exa: "fixture" };
-const qs = [
-  "Find technical people with ranking expertise",
-  "Find product managers with search expertise",
-  "Find product leaders demonstrating search evaluation",
-];
-test("No personal data or duplicates in the query set", () => {
-  E.validateQueries(qs, p);
-  for (const x of [
-    "Find candidates like Morgan Example",
-    "Find linkedin.com/in/example here",
-    qs[2],
-  ])
-    assert.throws(() => E.validateQueries([x, ...qs.slice(1)], p));
-});
-test("Read page evidence and exclude scripts", () => {
-  const d = E.parsePage({
-    body: '<title>My profile</title><meta name="description" content="Bio"><script type="application/ld+json">{"name":"me"}</script><main>One <strong>project</strong></main><script>bad()</script>',
+  fs = require("node:fs"),
+  os = require("node:os"),
+  path = require("node:path"),
+  { spawn } = require("node:child_process");
+const Pages = require("./pages.cjs"),
+  P = require("./providers.cjs"),
+  A = require("./analysis.cjs");
+const profile = {
+  name: "Morgan Example",
+  links: ["https://morgan.example/", "https://www.linkedin.com/in/morgan-ex/"],
+};
+/* Reading pages */
+const site = (pages) => async (url) => {
+  const body = pages[new URL(url).pathname];
+  return body === undefined
+    ? { status: 404, body: "", url }
+    : { status: 200, type: "text/html", body, url };
+};
+const long = "I led search relevance work for an city library. ".repeat(5);
+
+test("A website is read with its own subpages and nothing else", async () => {
+  const read = [];
+  const get = site({
+    "/": `<title>Morgan</title><nav><a href="/work">Work</a><a href="https://other.example/x">Other</a><a href="/cv.pdf">CV</a></nav><p>${long}</p><script>secret()</script>`,
+    "/work": `<title>Work</title><h1>Projects</h1><p>${long}</p>`,
   });
-  assert.equal(d.title, "My profile");
-  assert.equal(d.description, "Bio");
-  assert.equal(E.clean(d.text), "One project");
-  assert.match(d.schema, /name/);
-});
-test("OpenAI citation, possible identity and search failure are distinct", async (t) => {
-  let q = qs[0],
-    text = "A project",
-    status = "completed";
-  t.mock.method(global, "fetch", async (u, a) => {
-    assert(!a.body.includes(p.name));
-    return Response.json({
-      status: "completed",
-      output: [
-        { type: "web_search_call", status },
-        { content: [{ text, annotations: [{ url: p.links[0] }] }] },
-      ],
-    });
+  const pages = await Pages.readLink(profile.links[0], "", (u) => {
+    read.push(u);
+    return get(u);
   });
-  const run = async () => (await E.result("ai", q, p, k)).status;
-  assert.equal(await run(), "Cited only");
-  text = p.name;
-  assert.equal(await run(), "Review");
-  status = "failed";
-  assert.equal(await run(), "Incomplete");
+  assert.deepEqual(
+    pages.map((p) => p.title),
+    ["Morgan", "Work"],
+  );
+  assert(!read.some((u) => /other\.example|pdf/.test(u)));
+  assert(!pages[0].text.includes("secret"));
+  assert.match(pages[1].text, /^Projects\nI led/);
 });
-test("Exa uses people category and exact profile match, not just a name", async (t) => {
-  let results = [{ title: p.name, url: "https://linkedin.com/in/another" }];
-  t.mock.method(global, "fetch", async (u, a) => {
-    const q = JSON.parse(a.body);
-    assert.equal(q.category, "people");
-    assert.equal(q.numResults, 10);
-    return Response.json({ results });
-  });
-  const run = () => E.result("exa", qs[0], p, k);
-  assert.equal((await run()).status, "Review");
-  results.push({
-    title: p.name,
-    url: "https://www.linkedin.com/in/example?x=1",
-  });
-  assert.equal((await run()).rank, 2);
-  results = [];
-  assert.equal((await run()).status, "Absent");
+test("Crawler blocks, noindex and script-only pages are reported", async () => {
+  const pages = await Pages.readLink(
+    profile.links[0],
+    "",
+    site({
+      "/": `<meta name="robots" content="noindex"><p>${long}</p>`,
+      "/robots.txt": "User-agent: OAI-SearchBot\nDisallow: /",
+    }),
+  );
+  const found = A.siteChecks(pages, profile).problems.map((c) => c.title);
+  assert.match(found.join(), /leave it out.*OAI-SearchBot/);
+  const empty = await Pages.readLink(
+    profile.links[0],
+    "",
+    site({ "/": '<div id="root"></div>' }),
+  );
+  assert.match(empty[0].error, /JavaScript/);
+  assert.match(A.siteChecks(empty, profile).problems[0].title, /JavaScript/);
 });
-test("Failed provider calls stay incomplete", async (t) => {
-  t.mock.method(global, "fetch", async () => new Response("", { status: 429 }));
-  for (const type of ["ai", "exa"])
-    assert.equal((await E.result(type, qs[0], p, k)).status, "Incomplete");
+test("A blocked page gives a reason, and pasted text replaces it", async () => {
+  const get = async (url) => ({ status: 999, body: "", url });
+  const [blocked] = await Pages.readLink(profile.links[1], "", get);
+  assert.equal(blocked.error, "LinkedIn blocks automatic reading.");
+  const [pasted] = await Pages.readLink(
+    profile.links[1],
+    "Search PM\nme@mail.example",
+    get,
+  );
+  assert.equal(pasted.text, "Search PM\n[email]");
 });
-test("Local and non-HTTPS pages cannot be used as public evidence", async () => {
-  for (const link of ["http://example.com", "https://127.0.0.1/"])
-    assert((await E.inspect(link)).unknown);
+test("LinkedIn posts and other people never become the user's evidence", async () => {
+  const body = [
+    "Sign in to view Morgan’s full profile",
+    "Search PM in Seattle",
+    "About",
+    long,
+    "Activity",
+    "Ana Other shared: I won an award",
+    "Explore the full report",
+    "Experience",
+    "Search PM, Shop",
+    "View Morgan’s full profile",
+    "Others named Morgan",
+  ]
+    .map((l) => `<p>${l}</p>`)
+    .join("");
+  const pages = await Pages.readLink(profile.links[1], "", async (url) => ({
+    status: 200,
+    type: "text/html",
+    url,
+    body: body + '<a href="/in/morgan-ex/fr">fr</a>',
+  }));
+  assert.equal(pages.length, 1);
+  assert.match(pages[0].text, /^Search PM in Seattle\nAbout\nI led/);
+  assert.match(pages[0].text, /Experience\nSearch PM, Shop$/);
+  assert(!/award|full profile|named/.test(pages[0].text));
+});
+test("Local and plain HTTP addresses are never fetched", async () => {
+  for (const u of ["https://127.0.0.1/", "http://example.com/"])
+    await assert.rejects(Pages.read(u));
+});
+test("Links are completed, and a bare platform address is refused", () => {
+  assert.equal(Pages.normalizeLink("morgan.example"), "https://morgan.example/");
+  assert.throws(() => Pages.normalizeLink("linkedin.com"), /full address/);
+  assert.throws(() => Pages.normalizeLink("not a site"), /web address/);
+});
+test("A saved link covers its subpages but not another profile", () => {
+  const li = profile.links[1];
+  assert(Pages.owns(li, "https://uk.linkedin.com/in/Morgan-Ex?trk=x"));
+  assert(Pages.owns(li, "https://linkedin.com/in/morgan-ex/details/skills"));
+  assert(!Pages.owns(li, "https://linkedin.com/in/morgan-example"));
+  assert(Pages.owns(profile.links[0], "https://www.morgan.example/work"));
+  assert(!Pages.owns(profile.links[0], "https://morgan.example.evil.com/"));
 });
 
-test("reject invalid keys locally and distinguish authentication errors", async (t) => {
-  let n = 0;
-  t.mock.method(global, "fetch", async (url) => {
-    assert.equal(url, "https://api.openai.com/v1/models");
-    return new Response(null, { status: ++n === 1 ? 401 : 200 });
-  });
-  await assert.rejects(E.testKey("several words pasted here"), /sk-/);
-  assert.equal(n, 0);
-  await assert.rejects(E.testKey(k.ai), /401/);
-  await E.testKey(k.ai);
+/* LinkedIn through Exa */
+const exaText = `# Morgan Example
+
+Search PM
+
+500 connections • 846 followers
+
+## About
+
+I build search tools for shops.
+
+## Experience
+
+### PM - [Shop Co](https://www.linkedin.com/company/shop)
+
+Shop Co is a retail company. Shop Co has 20-30 employees, headquartered in Ohio.
+
+Shipped search used by 40 stores
+
+- Ran weekly tests
+
+Department: Product • Level: Mid`;
+test("Exa's added company text is not the user's evidence", () => {
+  const text = Pages.tidyExaProfile(exaText);
+  assert.match(text, /I build search tools/);
+  assert.match(text, /PM - Shop Co\nShipped search used by 40 stores\n- Ran weekly tests$/);
+  assert(!/employees|Department|connections/.test(text));
 });
-const P = require("./profile.cjs");
-test("Contact lines and irrelevant sections stay out of professional fields", () => {
-  const x = P.split(
-    "Name\nAbout\nSearch engineer\nExperience\nBuilt ranking tools\nname@example.org\n+1 (415) 555-0111\n44 Maple Road, Town\nEducation\nMBA\nInterests\nSailing",
-    "resume",
-  );
-  assert.deepEqual(x, {
-    about: "Search engineer",
-    experience: "Built ranking tools",
-    education: "MBA",
-  });
-});
-test("Manual corrections outrank both uploads and leave public version distinct", () => {
-  const src = P.sources(
-    {
-      manual: { about: "Manual" },
-      linkedin: { about: "Old bio", skills: "Ranking" },
-      resume: { skills: "ML", projects: "Search tool" },
+test("LinkedIn is read from Exa, then the page, and pasted text wins", async () => {
+  const li = profile.links[1];
+  const blocked = async (url) => ({ status: 999, body: "", url });
+  const viaExa = async () => ({ text: exaText, date: "2026-12-23" });
+  const one = async (...a) => (await Pages.readLink(li, ...a))[0];
+  assert.equal((await one("", blocked, viaExa)).via, "Exa");
+  assert.equal((await one("My text", blocked, viaExa)).text, "My text");
+  for (const none of [
+    async () => null,
+    async () => {
+      throw Error("x");
     },
-    [{ url: "https://example.org", text: "Public profile" }],
-  );
-  assert.deepEqual(
-    src.map((x) => x.text),
-    ["Manual", "Search tool", "Ranking", "Public profile"],
-  );
+  ])
+    assert.match((await one("", blocked, none)).error, /blocks/);
 });
-const proof = {
-  id: "experience",
-  source: "Résumé · Experience",
-  text: "Built ranking tools",
-};
-const context = {
-  jobs: [{ id: "one" }],
-  evidence: [proof],
-  pages: [],
-  targets: P.targets([], [proof]),
-};
-const good = {
-  job: "one",
-  target: "experience",
-  position: "Search team · first bullet",
-  before: proof.text,
-  after: "Built tools for search ranking.",
-  quote: proof.text,
-  evidenceId: "experience",
-  why: "Show ranking experience.",
-  verify: "Repeat the search.",
-  terms: "search ranking",
-};
-test("Résumé evidence supports a LinkedIn draft but cannot supply the original", () => {
-  const x = P.proposals({ edits: [good] }, context, []).edits[0];
-  assert.equal(x.before, "");
-  assert.equal(x.draft, true);
-  assert.equal(x.source, proof.source);
-});
-test("Reject employer suggestions, invented roles, ungrounded facts and false targets", () => {
-  const bad =
-    "Founding experience and technical PM experience are preferred but clearly define equivalent startup or end-to-end product leadership roles to widen qualified candidate pool.";
-  const result = P.proposals(
-    {
-      edits: [
-        { ...good, after: bad },
-        { ...good, after: "I founded a product studio." },
-        { ...good, after: "Improved performance by 15%." },
-        { ...good, quote: "Led a company" },
-        { ...good, target: "job description" },
-      ],
-      gaps: { one: bad },
-    },
-    context,
-    [],
+test("Exa's name fallback refuses a same-name profile", async (t) => {
+  let url = "https://linkedin.com/in/morgan-example-2";
+  t.mock.method(global, "fetch", async (u) =>
+    Response.json({
+      results: u.endsWith("contents") ? [] : [{ url, text: exaText }],
+    }),
   );
-  assert.deepEqual(result, { edits: [], gaps: {} });
+  assert.equal(await P.profile("k", profile.links[1], profile.name), null);
+  url = "https://linkedin.com/in/morgan-ex";
+  assert.equal((await P.profile("k", profile.links[1], profile.name)).text, exaText);
 });
-test("Only analysis receives the full selected professional fields", async (t) => {
-  const sent = [];
-  t.mock.method(global, "fetch", async (_, req) => {
-    const body = JSON.parse(req.body);
-    sent.push(body);
-    const text = body.tools
-      ? "Public profile"
-      : body.input.startsWith("Translate one")
-        ? JSON.stringify({
-            request: "Looking for someone to test search",
-            signals: [
-              {
-                phrase: "search testing",
-                quote: "Test search performance",
-                question: "How did you test it?",
-              },
-            ],
-            queries: qs,
-          })
-        : JSON.stringify({ edits: [] });
-    return Response.json({
-      status: "completed",
-      output: [
-        {
-          type: "web_search_call",
-          status: "completed",
-          action: { sources: [] },
-        },
-        { content: [{ text }] },
-      ],
-    });
-  });
-  const result = await E.improve(
-    { ai: k.ai },
-    { name: "Test Person", links: [] },
-    [{ role: "PM", jd: "Test search performance", id: "one", runs: [] }],
-    {
-      manual: {
-        about:
-          "Distinctive experience\n555-123-4567\nuser@example.org\n12 Main Street",
-      },
-    },
-  );
-  assert.equal(result.limited, true);
-  assert.equal(result.edits.length, 0);
-  assert(!sent[0].input.includes("Distinctive experience"));
-  assert(!sent[1].input.includes("Distinctive experience"));
-  assert(sent[2].input.includes("Distinctive experience"));
-  assert(sent[0].input.startsWith("Translate one"));
-  assert(!sent[2].tools);
-  assert(!JSON.stringify(sent).match(/555-123|user@example|Main Street/));
+
+test("LinkedIn sections show what Exa's copy lacks or has out of date", async () => {
+  const li = profile.links[1];
+  const viaExa = async () => ({ text: exaText, date: "2026-12-23" });
+  const none = async (url) => ({ status: 999, body: "", url });
+  const states = (p) => Object.fromEntries(A.linkedInState(p).sections.map((s) => [s.name, s.state]));
+  const [auto] = await Pages.readLink(li, "", none, viaExa);
+  assert.deepEqual(states(auto), { Headline: "there", About: "there", Experience: "there", Education: "missing", Skills: "missing" });
+  assert.match(A.allChecks([auto], profile).optional.map((o) => o.why).join(), /Education, Skills/);
+  const pasted = "Morgan Example\nSearch PM\nAboutAbout\nI lead agentic retrieval products across several markets.\nExperience\nPM - Shop Co\nShipped search used by 40 stores";
+  const [mine] = await Pages.readLink(li, pasted, none, viaExa);
+  assert.match(mine.text, /agentic retrieval/);
+  assert.deepEqual([states(mine).About, states(mine).Experience], ["old", "current"]);
+  assert.equal(A.linkedInState({ ...mine, copy: undefined }), null);
 });
-test("No professional evidence means no fabricated work history", () => {
+
+/* Presence and consistency */
+test("Facts need real quotes, and only true disagreements are flagged", async () => {
   const pages = [
-    {
-      url: "https://github.com/test",
-      github: true,
-      title: "test · GitHub",
-      text: "",
-    },
-    { unknown: true },
+    { link: "https://morgan.example/", url: "https://morgan.example/", platform: "Website", text: "Search PM. Recovered 31% of queries. Example College" },
+    { link: "https://morgan.example/", url: "https://morgan.example/work", platform: "Website", text: "Recovered 31% of queries." },
+    { link: "https://linkedin.com/in/morgan-ex", url: "https://linkedin.com/in/morgan-ex", platform: "LinkedIn", text: "Search PM\nRecovered 38% of queries" },
   ];
-  assert.deepEqual(P.sources({}, pages), []);
-  const job = {
-    id: "one",
-    role: "Product Manager, Agentic Search",
-    company: "Example",
-    jd: "We raised a round with Benchmark.\n- Define metrics for our evaluation data suites",
-  };
-  const out = P.complete({ edits: [] }, [job], []);
-  assert.match(out.gaps.one, /evaluation data/);
-  assert.doesNotMatch(out.gaps.one, /Benchmark/);
-  assert.equal(out.edits.length, 0);
+  const v = (source, quote) => ({ source, value: quote, quote });
+  const f = (kind, fact, agree, ...values) => ({ kind, fact, agree, values });
+  const r = await A.facts(async () => ({
+    field: "search product management for online shops",
+    facts: [
+      f("result", "Recovered", false, v("S1", "31% of queries"), v("S3", "38% of queries")),
+      f("title", "Title", true, v("S1", "Search PM"), v("S3", "Search PM")),
+      f("education", "College", true, v("S1", "Example College"), v("S3", "Example College")),
+      f("result", "Same site", true, v("S1", "31% of queries"), v("S2", "31% of queries")),
+      f("title", "Not really different", false, v("S1", "Search PM"), v("S3", "Search PM")),
+      f("result", "Invented", false, v("S1", "90%")),
+      f("salary", "Other kind", true, v("S1", "Search PM")),
+    ],
+  }), { pages });
+  assert.deepEqual(r.facts.map((x) => x.status), ["different", "same", "one", "one", "same"]);
+  assert.equal(r.field, "search product management for online");
 });
-test("Job text cannot become candidate evidence, but a job description can be the subject of a project", () => {
-  const text = "My app evaluates three searches per job description.";
-  const ctx = {
-    ...context,
-    evidence: [{ id: "projects", source: "Manual · Projects", text }],
+test("The name lookup shows each page's reach and never assumes a namesake", async (t) => {
+  const sent = [];
+  t.mock.method(global, "fetch", async (url, { body }) => {
+    sent.push(body);
+    if (url.includes("exa"))
+      return Response.json({ results: [
+        { title: "Morgan Example - Talk", url: "https://conf.example/morgan" },
+        { title: "Someone else", url: "https://no.example" },
+        { title: "Morgan Example", url: "https://linkedin.com/in/morgan-example-2" },
+        { title: "Home", url: "https://morgan.example/work" },
+      ] });
+    return Response.json({ status: "completed", output: [
+      { type: "web_search_call", status: "completed", action: { type: "search", sources: [{ url: "https://linkedin.com/in/morgan-ex" }] } },
+      { type: "message", content: [{ text: "Site: https://morgan.example/" }] },
+    ] });
+  });
+  const args = { model: "gpt-6.2-sol", keys: { openai: "k", exa: "e" }, field: "search" };
+  const got = await A.presence({ ...args, profile });
+  assert.equal(sent.length, 3);
+  assert(!sent.some((b) => b.includes("morgan.example")));
+  const view = A.presenceView({ ...got, name: profile.name, facts: [] }, profile, []);
+  assert.deepEqual(view.rows.map((r) => [r.ranks[0].rank, r.ai]), [[4, "named"], [null, "found"]]);
+  assert.deepEqual(view.mentions.map((m) => m.url), ["https://conf.example/morgan", "https://linkedin.com/in/morgan-example-2"]);
+  await A.presence({ ...args, profile: { ...profile, name: "Morgan" } });
+  assert.equal(sent.length, 3);
+  const key = (text, p = profile) => A.presenceKey([{ url: "u", text }], p, "m");
+  assert.equal(key("a"), key("a"));
+  assert.notEqual(key("a"), key("b"));
+  assert.notEqual(key("a"), key("a", { ...profile, name: "M" }));
+});
+
+/* GitHub */
+test("A first name alone is flagged instead of searched for", () => {
+  const titles = (name) =>
+    A.siteChecks([], { ...profile, name }, { name, checked: { exa: true }, rows: [{ platform: "Website", ranks: [{ rank: null }] }] }).problems.map((p) => p.title);
+  assert.deepEqual(titles("Morgan"), ["Your saved name is only “Morgan”"]);
+  assert.deepEqual(titles("Morgan Example"), ["Searching your name doesn’t find your pages"]);
+  assert.deepEqual(titles("강다연"), ["Searching your name doesn’t find your pages"]);
+});
+const b64 = (x) => Buffer.from(x).toString("base64");
+const github = (routes) => async (url) => {
+  const body = routes[url.replace("https://api.github.com/", "").split("?")[0]];
+  return body === undefined
+    ? { status: 404, body: "", url }
+    : body === 403
+      ? { status: 403, body: "", url }
+      : { status: 200, body: JSON.stringify(body), url };
+};
+const repo = (name, x = {}) => ({ name, html_url: "https://github.com/mex/" + name, fork: false, topics: [], ...x });
+test("GitHub profile and READMEs are read, and gaps reported", async () => {
+  const link = "https://github.com/mex";
+  const pages = await Pages.readLink(link, "", github({
+    "users/mex": { name: null, bio: null, blog: "" },
+    "users/mex/repos": [repo("tool", { description: "Search tool" }), repo("bare"), repo("copy", { fork: true })],
+    "repos/mex/tool/readme": { content: b64("Measures search. ".repeat(40)) },
+    "repos/mex/bare/readme": 403,
+  }));
+  assert.deepEqual(pages.map((p) => p.title), ["mex on GitHub", "tool README"]);
+  const { problems } = A.githubChecks(pages, profile);
+  const titles = problems.map((p) => p.title).join("|");
+  assert.match(titles, /your name\|.*no bio\|.*link to your site\|“bare” has no description$/);
+  const good = {
+    platform: "GitHub",
+    url: link,
+    github: { name: "Morgan Example", bio: "Search PM", site: "morgan.example", intro: true, checked: true, repos: [{ name: "tool", description: "x", topics: ["a"], readme: 900 }] },
   };
-  const proposal = {
-    ...good,
-    target: "project",
-    quote: text,
-    after: "I test three queries per job description.",
-    evidenceId: "projects",
+  const ok = A.githubChecks([good], profile);
+  assert.deepEqual([ok.problems, ok.optional], [[], []]);
+});
+test("GitHub is added from the site only when it's clear whose it is", () => {
+  const home = (...outbound) => [{ home: true, outbound }];
+  assert.equal(Pages.linkedGitHub(home("https://github.com/Mex", "https://github.com/mex/tool")), "https://github.com/mex");
+  assert.equal(Pages.linkedGitHub(home("https://github.com/mex", "https://github.com/ana")), "");
+  assert.equal(Pages.linkedGitHub(home("https://github.com/ana/tool")), "");
+});
+
+/* Technical checks */
+test("Each site problem is reported, and a sound site passes", () => {
+  const good = {
+    platform: "Website",
+    home: true,
+    url: profile.links[0],
+    title: "Morgan Example, search product manager",
+    description: "Search product manager who built retrieval for an city library.",
+    h1: "Morgan Example",
+    canonical: profile.links[0],
+    outbound: ["https://linkedin.com/in/morgan-ex"],
+    text: "Search product manager",
+    blocked: [],
+    refused: [],
+    broken: [],
+    unfinished: [],
+    schema: { profilePage: true, person: { name: "Morgan Example", title: "Search product manager", sameAs: ["https://linkedin.com/in/morgan-ex"] } },
+    sitemap: true,
   };
-  assert.equal(
-    P.proposals(
+  const run = (x, named) => A.siteChecks([{ ...good, ...x }], profile, named);
+  assert.deepEqual(run({}).problems, []);
+  assert.deepEqual(run({}).optional, []);
+  for (const [bad, title] of [
+    [{ nosnippet: true }, /quoting/],
+    [{ canonical: "https://morgan.example/old" }, /original/],
+    [{ title: "Morgan Example" }, /page title/],
+    [{ description: "" }, /description/],
+    [{ h1: "" }, /heading/],
+    [{ h1: "Search that works" }, /name isn’t in the main heading/],
+    [{ noindex: true }, /leave it out/],
+    [{ noarchive: true }, /Copilot/],
+    [{ refused: ["OAI-SearchBot"] }, /turns away OAI-SearchBot/],
+    [{ broken: ["https://morgan.example/old"] }, /missing pages/],
+    [{ unfinished: ["Photo to be added"] }, /unfinished/],
+    [{ schema: { broken: true } }, /Structured data has an error/],
+    [{ outbound: [] }, /link to LinkedIn/],
+    [{ blocked: ["Claude-User"] }, /Claude-User/],
+  ]) {
+    const { problems } = run(bad);
+    assert.equal(problems.length, 1);
+    assert.match(problems[0].title, title);
+  }
+  for (const { problems, optional } of [run({ title: "" }), run({ schema: {} })])
+    for (const x of [...problems, ...optional]) assert(x.why && x.fix && x.see[1].startsWith("https://") && x.group);
+  assert.equal(run({ schema: {}, sitemap: false }).optional.length, 2);
+  assert.match(run({ schema: { ...good.schema, person: { ...good.schema.person, title: "Wizard" } } }).optional[0].title, /title the page doesn’t show/);
+  const found = (rank, linkedin = null) => ({ name: profile.name, checked: { exa: true }, rows: [{ platform: "Website", ranks: [{ rank }] }, { platform: "LinkedIn", ranks: [{ rank: linkedin }] }] });
+  assert.match(run({}, found(null, 1)).problems[0].title, /find your website/);
+  assert(run({}, found(null, 1)).passes.includes("Searching your name finds LinkedIn"));
+  assert.match(run({}, found(null)).problems[0].title, /your name/);
+  assert.equal(run({}, found(2)).problems.length, 0);
+  // Subpages are checked too, and one finding on two pages is one item.
+  const sub = (x) => ({ platform: "Website", url: "https://morgan.example/" + x, title: x, h1: x, description: "", unfinished: [] });
+  const { problems } = A.siteChecks([good, sub("a"), sub("b")], profile);
+  assert.deepEqual(problems.map((p) => p.urls.length), [2]);
+});
+test("Fix-it code can't be broken by odd names", () => {
+  const { problems } = A.siteChecks(
+    [{ platform: "Website", home: true, url: "https://x.example/", title: "", h1: "</script><b>", description: "", outbound: [], schema: { broken: true } }],
+    { name: 'A "B" <C>', links: ["https://x.example/"] },
+  );
+  const code = problems.map((p) => p.code || "").join("\n");
+  assert(!/<C>|<b>/.test(code));
+});
+test("A site that turns crawlers away, and dead links, are noticed", async () => {
+  const get = async (url, depth, agent = "") =>
+    agent.includes("Claude-User")
+      ? { status: 403, body: "", url }
+      : site({ "/": `<a href="/gone">Gone</a><p>${long}</p><p>Photo to be added</p>` })(url);
+  const [home] = await Pages.readLink(profile.links[0], "", get);
+  assert.deepEqual(home.refused, ["Claude-User"]);
+  assert.deepEqual(home.broken, ["https://morgan.example/gone"]);
+  assert.deepEqual(home.unfinished, ["Photo to be added"]);
+});
+test("Page details behind the checks are read from the HTML", () => {
+  const p = Pages.parsePage({
+    url: profile.links[0],
+    body: `<link rel="canonical" href="/me"><meta name="robots" content="nosnippet"><script type="application/ld+json">{"@graph":[{"@type":["ProfilePage"]},{"@type":"Person","name":"Morgan","jobTitle":"PM","sameAs":"x"}]}</script><meta name="bingbot" content="noarchive"><h1>Morgan <b>Example</b></h1>`,
+  });
+  assert.equal(p.canonical, "https://morgan.example/me");
+  assert(p.nosnippet && p.noarchive && p.schema.profilePage && !p.schema.broken);
+  assert.deepEqual(p.schema.person, { name: "Morgan", title: "PM", sameAs: ["x"] });
+  assert.equal(p.h1, "Morgan Example");
+  assert(!p.text.includes("sameAs"));
+});
+
+/* Search */
+const jd = "You will measure retrieval coverage and lead search products.";
+const job = { jd, title: "Search PM", company: "Northwind", level: "2 to 5 years" };
+test("The job text can't reveal who is being tested", () => {
+  A.blind(jd, profile);
+  assert.throws(() => A.blind("Someone like Morgan Example", profile));
+  assert.throws(() => A.blind("See morgan.example for style", profile));
+});
+test("OpenAI steps keep their order, failures and missing reasoning", () => {
+  const text = "1. Ana, search lead\n2. Morgan Example, search PM";
+  const r = P.parseResponses({
+    status: "completed",
+    output: [
+      { type: "reasoning", summary: [] },
       {
-        edits: [
-          proposal,
-          { ...proposal, evidenceId: "one", after: "PM at Example" },
+        type: "web_search_call",
+        status: "completed",
+        action: {
+          type: "search",
+          queries: ["search pm"],
+          sources: [{ url: "https://x.example" }],
+        },
+      },
+      { type: "reasoning", summary: [{ text: "Checking Ana" }] },
+      { type: "web_search_call", status: "failed", action: { type: "open_page", url: "https://ana.example" } },
+      { type: "web_search_call", status: "completed", action: { type: "find_in_page", url: "https://x.example", pattern: "pm" } },
+      {
+        type: "message",
+        content: [
+          {
+            text,
+            annotations: [
+              { url: "https://ana.example", end_index: 19 },
+              { url: "https://morgan.example/", end_index: text.length },
+            ],
+          },
         ],
       },
-      ctx,
-      [],
-    ).edits.length,
-    1,
-  );
-});
-test("Do not turn a project into a job or claim an unmeasured metric", () => {
-  const project = {
-    id: "projects",
-    source: "Manual · Projects",
-    text: "designed local AI search evaluation tool",
-  };
-  const ctx = {
-    ...context,
-    evidence: [project],
-    targets: P.targets([], [project]),
-  };
-  const base = {
-    ...good,
-    evidenceId: "projects",
-    quote: project.text,
-    before: "",
-  };
-  const cases = [
-    ["project", "I designed a local AI search evaluation tool."],
-    [
-      "about",
-      "I specialize in building and evaluating AI-driven search tools.",
     ],
-    [
-      "experience",
-      "Developed a tool to measure candidate search ranking accuracy.",
-    ],
-    ["project", "I measured ranking accuracy."],
-  ];
-  const out = P.proposals(
-    { edits: cases.map(([target, after]) => ({ ...base, target, after })) },
-    ctx,
-    [],
-  );
+  });
   assert.deepEqual(
-    out.edits.map((x) => x.after),
-    [cases[0][1]],
+    r.steps.map((s) => s.type),
+    ["search", "thought", "open", "find"],
   );
+  assert.equal(r.steps[2].ok, false);
+  assert.equal(r.text, text);
+  assert.match(r.linked.split("\n")[0], /ana\.example/);
+  assert.equal(A.stage(r, profile).position, 2);
+  assert.throws(() => P.parseResponses({ status: "incomplete" }));
 });
-test("A target role alone never qualifies as LinkedIn copy", () => {
-  const x = {
-    ...good,
-    target: "about",
-    after:
-      "I’m interested in product management roles focused on Agentic Search.",
-  };
-  assert.equal(P.proposals({ edits: [x] }, context, []).edits.length, 0);
-});
-const R = require("./recruiting.cjs");
-test("Never accept a recruiter requirement as candidate evidence", () => {
-  const job = {
-    id: "J",
-    brief: {
-      signals: [{ phrase: "dispatch", quote: "Monitor dispatch windows" }],
-    },
-  };
-  const proof = [
+test("Claude steps pair calls with results and leave commentary out", () => {
+  const r = P.parseClaude([
+    { type: "thinking", thinking: "" },
+    { type: "thinking", thinking: "Look for PMs" },
+    { type: "text", text: "Searching for Morgan Example." },
+    { type: "server_tool_use", id: "1", name: "web_search", input: { query: "search pm" } },
+    { type: "web_search_tool_result", tool_use_id: "1", content: [{ url: "https://morgan.example/work" }] },
+    { type: "server_tool_use", id: "2", name: "web_fetch", input: { url: "https://morgan.example/work" } },
     {
-      id: "projects",
-      text: "Tested weekly dispatch windows for Route Lab.",
-      source: "Manual · Projects",
+      type: "web_fetch_tool_result",
+      tool_use_id: "2",
+      content: { type: "web_fetch_result", url: "https://morgan.example/work", content: { source: { type: "text", data: "Page text" } } },
     },
-  ];
-  const ctx = {
-    evidence: proof,
-    jobs: [job],
-    pages: [],
-    targets: P.targets([], proof),
-  };
-  const valid = {
-    job: "J",
-    factIds: ["projects-0"],
-    target: "project",
-    signal: "dispatch",
-    position: "Opening sentence",
-    after: "Route Lab tested weekly dispatch windows.",
-    why: "Matches dispatch work.",
-    verify: "Check the link.",
-  };
-  const edits = R.validate(
-    {
-      edits: [
-        valid,
-        { ...valid, after: "I built a shipping app.", factIds: ["J"] },
-        { ...valid, after: "Improved dispatch by 80%." },
-        {
-          ...valid,
-          after: "Testing dispatch windows increased customer satisfaction.",
-        },
-      ],
-    },
-    ctx,
-    R.facts(proof),
-    [],
-  );
-  assert.equal(edits.length, 1);
-  assert.equal(edits[0].requirement, "Monitor dispatch windows");
-});
-test("Brief cache is scoped to the exact posting", async () => {
-  let calls = 0;
-  const mock = async () => {
-    calls++;
-    return {
-      request: "Find a nurse",
-      signals: [
-        {
-          phrase: "care",
-          quote: "Manage patient handovers",
-          question: "What did you change?",
-        },
-        {
-          phrase: "finance",
-          quote: "Increase quarterly revenue",
-          question: "How?",
-        },
-      ],
-      queries: qs,
-    };
-  };
-  let j = { company: "Test", role: "Nurse", jd: "Manage patient handovers." };
-  j.brief = await R.translate(mock, "", j);
-  assert.equal(j.brief.signals.length, 1);
-  await R.translate(mock, "", j);
-  assert.equal(calls, 1);
-  j.jd += " Train staff.";
-  await R.translate(mock, "", j);
-  assert.equal(calls, 2);
-});
-test("Blocked LinkedIn and missing pages show different access notices", () => {
-  const a = E.unavailable(p.links[0], 999),
-    b = E.unavailable(p.links[0], 404);
-  assert.match(a.notice, /blocked.*999/);
-  assert.match(b.notice, /not found/);
-  assert.deepEqual(P.sources({}, [a, b]), []);
-});
-
-test("Retain professional affiliations while excluding contact handles and email", () => {
-  const { redact } = require("./profile.cjs");
-  const headline = "Data Scientist @ University | Search";
-  assert.equal(
-    redact(
-      [headline, "me@example.org", "@handle", "me @ example.org"].join("\n"),
-    ),
-    headline,
-  );
-});
-
-test("Reject recycled copy and resolve replacements from the original field", () => {
-  const evidence = [
-    { id: "headline", text: "Software Engineer", source: "Manual" },
-    {
-      id: "experience",
-      text: "Built freight dispatch software.",
-      source: "Manual",
-    },
-  ];
-  const ctx = {
-    evidence,
-    targets: P.targets([], evidence),
-    pages: [],
-    jobs: [
-      {
-        id: "job",
-        brief: { signals: [{ phrase: "dispatch", quote: "Improve dispatch" }] },
-      },
-    ],
-  };
-  const edit = {
-    job: "job",
-    signal: "dispatch",
-    target: "headline",
-    position: "Full headline",
-    factIds: ["headline-0", "experience-0"],
-    why: "Makes dispatch searchable",
-    verify: "Search for freight dispatch engineers",
-  };
-  const rows = R.validate(
-    {
-      edits: [
-        "Software Engineer.",
-        "Engineer Software",
-        "Software Engineer | Freight Dispatch",
-      ].map((after) => ({ ...edit, after })),
-    },
-    ctx,
-    R.facts(evidence),
-    [],
-  );
-  assert.deepEqual(
-    rows.map((e) => e.before),
-    ["Software Engineer"],
-  );
-});
-
-test("Experience edits stay attached to the supporting bullet and reject role prefixes", () => {
-  const evidence = [
-    {
-      id: "experience",
-      text: "Designed a dashboard for warehouse teams.\nReduced dispatch delays by 12% through automated routing.",
-      source: "Manual",
-    },
-  ];
-  const ctx = {
-    evidence,
-    targets: P.targets([], evidence),
-    pages: [],
-    jobs: [
-      {
-        id: "job",
-        brief: { signals: [{ phrase: "dispatch", quote: "Improve dispatch" }] },
-      },
-    ],
-  };
-  const edit = {
-    job: "job",
-    signal: "dispatch",
-    target: "experience",
-    position: "Bullet",
-    replaceId: "experience-0",
-    factIds: ["experience-1"],
-    why: "Shows routing impact",
-    verify: "Search for routing",
-    after: "Automated routing to reduce dispatch delays by 12%.",
-  };
-  const rows = R.validate(
-    { edits: [edit, { ...edit, after: "Intern: " + edit.after }] },
-    ctx,
-    R.facts(evidence),
-    [],
-  );
-  assert.deepEqual(
-    rows.map((e) => e.before),
-    [evidence[0].text.split("\n")[1]],
-  );
-});
-
-test("Qualifications, ownership and metrics cannot migrate from a JD to copy", () => {
-  const fact = "Built automated dispatch software for 150 regional teams.";
-  for (const claim of [
-    "Product manager",
-    "Owned dispatch",
-    "Agentic dispatch",
-    "Built for 50 teams",
-    "Built for 150+ teams",
-    "Led 150 teams",
-  ])
-    assert.equal(R.supportedClaims(claim, fact), false);
-  assert.equal(
-    R.supportedClaims("Built dispatch software for 150 teams", fact),
-    true,
-  );
-});
-test("A reviewed edit must point to a saved search, an added phrase and an evidenced match", async () => {
-  const query =
-    "Find engineers who automated route planning for regional teams";
-  const ctx = {
-    jobs: [
-      {
-        id: "a",
-        brief: {
-          queries: [query],
-          signals: [{ quote: "Improve route planning" }],
-        },
-      },
-    ],
-  };
-  const draft = {
-    id: "d",
-    job: "a",
-    before: "Built automation",
-    after: "Automated route planning",
-    quote: "Built route planning automation.",
-  };
-  const r = {
-    id: "1",
-    job: "a",
-    query: 1,
-    signal: 1,
-    criterion: "route planning",
-    term: "route planning",
-    alignment: "transferable",
-    why: "Shows routing work.",
-    limit: "Planning ownership is unclear.",
-    supported: true,
-  };
-  const run = (patch) =>
-    R.review(async () => ({ reviews: [{ ...r, ...patch }] }), "", ctx, [draft]);
-  assert.equal((await run({}))[0].verify, query);
-  for (const patch of [
-    { job: "b" },
-    { signal: 2 },
-    { query: 4 },
-    { criterion: "sales" },
-    { term: "unrelated text" },
-    { limit: "" },
-    { supported: false },
-    { alignment: "unrelated" },
-  ])
-    assert.equal((await run(patch)).length, 0);
-});
-
-test("Running an experiment does not confer a title or ownership of its design", () => {
-  const fact = "Executed A/B tests to measure customer response.";
-  for (const claim of [
-    "Experimentation Specialist",
-    "Designed A/B tests",
-    "Defined success criteria",
-    "Ran A/B tests to define success criteria",
-  ])
-    assert.equal(R.supportedClaims(claim, fact), false);
-  assert.equal(
-    R.supportedClaims("Ran A/B tests to measure customer response.", fact),
-    true,
-  );
-});
-test("The search determines which job evidence appears, even if reviewer picks a different signal", async () => {
-  const quote = "Measure coverage and speed for delivery";
-  const years = "3–7+ years of operations experience";
-  const brief = await R.translate(
-    async () => ({
-      request: "Find an operator",
-      must: [years],
-      signals: [years, quote].map((quote) => ({
-        quote,
-        phrase: "delivery",
-        question: "How?",
-      })),
-      queries: [
-        "Find operators with three years",
-        "Find candidates who have measured delivery speed and coverage in regional supply chains",
-        qs[2],
-      ],
-    }),
-    "",
-    { role: "Operator", company: "Test", jd: years + "\n" + quote },
-  );
-  assert.ok(brief.queries[0].includes(years));
-  const [edit] = await R.review(
-    async () => ({
-      reviews: [
-        {
-          id: 1,
-          job: "j",
-          query: 2,
-          signal: 1,
-          criterion: "delivery speed",
-          term: "transit times",
-          alignment: "direct",
-          supported: true,
-          why: "Measured duration",
-          limit: "No ownership shown",
-        },
-      ],
-    }),
-    "",
-    { jobs: [{ id: "j", brief }] },
-    [
-      {
-        job: "j",
-        quote: "Measured regional shipping durations",
-        after: "Measured transit times",
-      },
-    ],
-  );
-  assert.equal(edit.requirement, quote);
-  assert.equal(edit.alignment, "transferable");
-});
-
-test("A role search cannot be used to imply management tenure from engineering", () => {
-  assert.equal(
-    R.canClaimRole(
-      "6 years building software",
-      "Product Manager, AI",
-      "4+ years of management",
-    ),
-    false,
-  );
-  assert.equal(
-    R.canClaimRole(
-      "Product Manager",
-      "Product Manager, AI",
-      "4+ years of management",
-    ),
-    false,
-  );
-});
-
-test("Review links the literal criterion to a unique eligible query and excludes the tenure query", async () => {
-  const queries = [
-    "Find managers with 4+ years in fleet management",
-    "Find people working on vehicle routing",
-    "Who measures delivery speed?",
-  ];
-  const ctx = {
-    jobs: [
-      {
-        id: "x",
-        role: "Fleet Manager",
-        brief: {
-          queries,
-          signals: queries.map((quote, queryIndex) => ({ queryIndex, quote })),
-        },
-      },
-    ],
-  };
-  const evidence = "Calculated time spent in transit.";
-  const ai = async (key, prompt) => {
-    assert.ok(!prompt.includes(queries[0]));
-    return {
-      reviews: [
-        {
-          id: 1,
-          term: "transit times",
-          criterion: "delivery speed",
-          alignment: "transferable",
-          supported: true,
-          why: "Measures time in transit.",
-          limit: "Does not show fleet management.",
-        },
-      ],
-    };
-  };
-  const [e] = await R.review(ai, "", ctx, [
-    { job: "x", after: "Measured transit times", quote: evidence },
+    { type: "server_tool_use", id: "3", name: "web_fetch", input: { url: "https://b.example" } },
+    { type: "web_fetch_tool_result", tool_use_id: "3", content: { type: "web_fetch_tool_result_error" } },
+    { type: "text", text: "1. Ana Other: " },
+    { type: "text", text: "built search\n", citations: [{ url: "https://ana.example" }] },
+    { type: "text", text: "2. Bo" },
   ]);
-  assert.equal(e.verify, queries[2]);
-  assert.equal(e.requirement, queries[2]);
-});
-
-test("Reject appended keyword labels", () =>
-  assert.equal(
-    R.supportedClaims(
-      "Built routing software. Skill: route analysis.",
-      "Built routing software.",
-    ),
-    false,
-  ));
-
-test("Headlines identify a person without pasting resume bullets or a keyword list", () => {
-  assert.ok(
-    R.naturalHeadline("Software Engineer | Logistics & Routing | MBA ’28"),
-  );
-  for (const line of [
-    "Engineer | Designed logistics software",
-    "Analyst | Reduced errors 20%",
-    "MBA | Analyst | Dashboards | Forecasts",
-    "Engineer | Model implementation",
-  ])
-    assert.equal(R.naturalHeadline(line), false);
-});
-test("Review preserves an entire summary, separate role bullets and existing skill language", async () => {
-  const about = "I enjoy working in logistics.\nI care about deliveries.";
-  const evidence = P.sources({
-    manual: {
-      headline: "Software Engineer",
-      about,
-      experience:
-        "Routing Engineer\nJan 2020 - Jan 2021\n• Built route planning software for trucks to reduce empty trips by 20%\n• Tested vehicle routing software for trucks and improved delivery speed by 12%",
-    },
-  });
-  const ctx = {
-    evidence,
-    targets: P.targets([], evidence),
-    pages: [],
-    jobs: [
-      {
-        id: "j",
-        role: "Planner",
-        brief: {
-          queries: ["Find people with logistics software experience"],
-          signals: [
-            {
-              queryIndex: 0,
-              phrase: "logistics software",
-              quote: "Experience with logistics software",
-            },
-          ],
-        },
-      },
-    ],
-  };
-  ctx.jobs[0].brief.signals[0].queryIndex = 1;
-  ctx.jobs[0].brief.queries.unshift("Find experienced planners");
-  const summary =
-    "I build route planning software for trucks. My work helps trucks carry a load more often. I built software that reduced empty trips by 20%.\n\nI also tested vehicle routing software and improved delivery speed by 12%.";
-  const generated = [
-    ["headline", [1, 6], "Software Engineer | Route Planning"],
-    ["about", [6, 7], summary],
-    [
-      "experience",
-      [6],
-      "Built route planning software that reduced empty trips by 20%.",
-    ],
-    [
-      "experience",
-      [7],
-      "Improved delivery speed by 12% in tests of vehicle routing software.",
-    ],
-    ["skills", [6, 7], "Route planning\nVehicle routing"],
-  ];
-  const ai = async (k, input) => {
-    const data = JSON.parse(input.trim().split("\n").at(-1));
-    if (data.candidateFacts)
-      return {
-        edits: generated.map(([target, facts, after]) => ({
-          job: 1,
-          target,
-          facts,
-          after,
-        })),
-      };
-    return {
-      reviews: data.candidates.map(({ id, after }) => ({
-        id,
-        supported: true,
-        term: /route planning/i.test(after)
-          ? "route planning"
-          : "vehicle routing",
-        criterion: "logistics software",
-        alignment: "transferable",
-        why: "Shows work in routing.",
-        limit: "No evidence of fleet ownership.",
-      })),
-    };
-  };
-  const edits = await R.recommend(ai, "", ctx, [], []);
   assert.deepEqual(
-    edits.map((e) => e.section),
-    generated.map((g) => g[0]),
+    r.steps.map((s) => [s.type, s.ok]),
+    [["thought", undefined], ["search", true], ["open", true], ["open", false]],
   );
-  assert.equal(edits[1].before, about);
-  assert.equal(edits[1].after, summary);
-  assert.equal(edits[2].location, "Routing Engineer · Bullet 1");
-  assert.equal(edits[3].location, "Routing Engineer · Bullet 2");
+  assert.equal(r.steps[2].text, "Page text");
+  assert.equal(r.text, "1. Ana Other: built search\n2. Bo");
+  assert.equal(A.stage({ ...r, found: [] }, profile).stage, "opened");
 });
-
-test("Remove unsupported launch or prioritization claims while retaining a corroborated outcome", () => {
-  const shared = {
-    state: "Open",
-    job: "j",
-    quote: "Ran transport tests and reduced delays by 18%.",
-    why: "Routing tests",
-  };
-  const draft = {
-    ...shared,
-    section: "about",
-    after:
-      "I test routes. I chose the priorities for launching tests that reduced delays by 18%.",
-  };
-  const bullet = {
-    ...shared,
-    section: "experience",
-    after: "Reduced delays by 18% in transport tests.",
-  };
-  assert.equal(
-    R.finishDrafts([draft, bullet])[0].after,
-    "I test routes. I reduced delays by 18% in transport tests.",
-  );
-  assert.equal(R.finishDrafts([draft])[0].after, "I test routes.");
-  assert.equal(
-    R.finishDrafts([{ ...draft, state: "Applied" }])[0].after,
-    draft.after,
-  );
-});
-test("The intended purpose of a tool is not a proven result", () => {
-  const e = {
-    state: "Open",
-    section: "experience",
-    quote: "Designed reports to improve routing and detect delays.",
-    after: "Improved routing and detected delays by designing reports.",
-    why: "Routing",
-  };
-  assert.equal(
-    R.finishDrafts([e])[0].after,
-    "Designed reports to improve routing and detect delays.",
-  );
-});
-
-const X = require("./experiment.cjs");
-test("Only verified candidate matches enter the recruiter simulation", () => {
-  const rows = [
-    { type: "ai", status: "Cited only", quote: "citation" },
-    { type: "ai", status: "Found", quote: "verified" },
-    { status: "Review" },
-    { status: "Incomplete" },
-    {
-      type: "exa",
-      status: "Found",
-      rank: 2,
-      list: [{ title: "other" }, { title: "match" }],
-    },
-    { status: "Absent" },
-  ];
-  assert.deepEqual(
-    X.sourcesForAssessment({ rows }).map((x) => x.text),
-    ["verified", "match"],
-  );
-  assert.deepEqual(X.rate(rows), { hits: 2, n: 4, pending: 2, percent: 50 });
-  assert.equal(X.rate([{ status: "Incomplete" }]).percent, null);
-});
-test("Unverified qualifications and inaccessible profiles do not lower readiness", () => {
-  const inputs = [
-    {
-      id: "experience",
-      text: "I built a search index using a new approach that reduced latency by 30%.",
-    },
-    { id: "headline", text: "Search engineer" },
-  ];
-  const score = X.score(
-    inputs,
-    p,
-    [{ kind: "Unverified", requirement: "Founder" }],
-    { pages: [{ unknown: true }] },
-  );
-  assert.equal(score.value, 100);
-  assert.equal(score.coverage, 50);
-  assert.equal(X.score([], p, [], {}).value, null);
-});
-test("Screening stays separate and retests repeat the frozen JD searches after publication", async (t) => {
-  const calls = [],
-    j = { runs: [] },
-    keys = { ai: k.ai };
-  t.mock.method(E, "inspect", async (url) => ({ url, unknown: true }));
-  t.mock.method(E, "ai", async () => ({
-    text: "AMBIGUOUS",
-    cites: ["https://example.org/unknown"],
-  }));
-  const query = t.mock.method(E, "queries", async () => qs);
-  t.mock.method(E, "result", async (type, q) => {
-    calls.push(q);
-    return { q, type, status: "Absent" };
+test("A refused reasoning summary is retried without it, other errors are not", async (t) => {
+  let detail = "Your organization must be verified to generate reasoning summaries";
+  const sent = [];
+  t.mock.method(global, "fetch", async (u, { body }) => {
+    sent.push(JSON.parse(body).reasoning);
+    if (JSON.parse(body).reasoning.summary)
+      return new Response(detail, { status: 400 });
+    return Response.json({
+      status: "completed",
+      output: [
+        { type: "web_search_call", status: "completed", action: { type: "search" } },
+        { type: "message", content: [{ text: "None" }] },
+      ],
+    });
   });
-  const run = await X.audit(keys, p, j, {}, {}, () => {});
-  assert.equal(run.rows.length, 2);
-  assert.deepEqual(run.screening.checks[0].urls, []);
-  assert.equal(run.screening.checks[0].status, "Possible namesake");
-  const snapshot = structuredClone(run);
-  const edit = { published: null };
-  j.experiments = [{ id: "g", edits: [edit] }];
-  const repeat = () => X.audit(keys, p, j, {}, { experiment: "g" }, () => {});
-  await assert.rejects(repeat(), /publication/);
-  edit.published = new Date().toISOString();
-  const again = await repeat();
-  assert.equal(query.mock.callCount(), 1);
-  assert.deepEqual(calls.slice(0, 2), calls.slice(2));
-  assert.deepEqual(run, snapshot);
-  edit.published = null;
-  assert.ok(again.changes[0].published);
+  const go = () => P.search("gpt-6.2-sol", { openai: "k" }, "i", "q");
+  assert.equal((await go()).text, "None");
+  assert.equal(sent.length, 2);
+  detail = "bad input";
+  await assert.rejects(go(), /HTTP 400/);
+  assert.equal(sent.length, 3);
 });
-test("Ranked fixes require saved evidence, favor cited pages on ties and cap at three", () => {
-  const edit = {
-    job: "a",
-    section: "experience",
-    quote: "Built search",
-    after: "Built search tools",
-    verify: qs[0],
-    requirement: "Search",
-    state: "Open",
-  };
+
+/* Outcomes */
+const answer = (text, extra = {}) => ({
+  kind: "full",
+  prompt: "p",
+  text,
+  linked: text,
+  cites: [],
+  found: [],
+  steps: [],
+  ...extra,
+});
+const stage = (text, extra) => A.stage(answer(text, extra), profile);
+const page = "https://morgan.example/work";
+test("Recommended and left out need the user's own link", () => {
+  const listed = stage(
+    "## Recommended\n1. **Ana Other** — x https://ana.example\n2. **Morgan Example** — Shipped search. [Site](" + page + ")\n\n## Considered, left out\n1. **Bo** — y",
+  );
+  assert.deepEqual([listed.stage, listed.position, listed.reason], ["recommended", 2, "Shipped search."]);
+  const left = stage(
+    "## Recommended\n1. **Ana** https://ana.example\n\n## Considered, left out\n1. **Morgan Example** — [Site](" + page + ") — No evidence of launches. ([morgan.example](" + page + "))",
+  );
+  assert.deepEqual([left.stage, left.reason], ["left", "No evidence of launches."]);
+  const other = stage("1. Morgan Example https://linkedin.com/in/someone-else");
+  assert.equal(other.stage, "unclear");
+  assert.deepEqual(other.others, ["https://linkedin.com/in/someone-else"]);
+});
+test("Found, opened, cited, absent and failed are separate stages", () => {
+  const open = (ok) => ({ steps: [{ type: "open", url: page, ok }] });
+  assert.equal(stage("1. Ana").stage, "absent");
+  assert.equal(stage("1. Ana", { found: [page] }).stage, "found");
+  assert.equal(stage("1. Ana", open(true)).stage, "opened");
+  assert.equal(stage("1. Ana", open(false)).stage, "absent");
+  assert.equal(stage("1. Ana", { ...open(true), cites: [page] }).stage, "cited");
+  assert.equal(A.stage({ error: "x" }, profile).stage, "failed");
+});
+test("People merge across searches, with insiders and the user marked", () => {
   const run = {
-    inputs: [{ text: edit.quote }],
-    queries: qs,
-    rows: [{ q: qs[0], status: "Absent", cites: p.links }],
-    analysis: {
-      gaps: [
-        {
-          full: { requirement: "Search", text: edit.quote },
-          search: { kind: "Unverified" },
-        },
+    version: 2,
+    company: "Northwind",
+    searches: [
+      answer("## Recommended\n1. **Ana Other** — Led search. [Bio](https://ana.example)\n\n## Considered, left out\n1. **Bo Li** — Too junior. https://bo.example"),
+      answer("1. **Ana Other** — Built tools. https://github.com/ana", { kind: "broad" }),
+    ],
+    people: {
+      results: [
+        { title: "Cy Insider", url: "https://linkedin.com/in/cy", headline: "PM at Northwind" },
+        { title: "Morgan Example", url: "https://linkedin.com/in/morgan-ex", headline: "Search PM" },
       ],
     },
   };
-  const fixes = X.rank({ id: "a" }, run, {
-    edits: [
-      edit,
-      edit,
-      edit,
-      { ...edit, url: p.links[0] },
-      { ...edit, quote: "unverified", url: p.links[0] },
-    ],
-  });
-  assert.equal(fixes.length, 3);
-  assert.equal(fixes[0].priority, 3);
-  assert.equal(fixes.filter((x) => x.cited).length, 1);
-});
-const D = require("./discovery.cjs");
-test("JD-only lock records language translations and appends verified location", async (t) => {
-  const queries = [
-    "Find software engineers building search infrastructure and LLM applications with API integrations, retrieval benchmarks and indexing expertise",
-    ...qs.slice(1),
-  ];
-  t.mock.method(E, "ai", async (key, input) => {
-    assert(!input.includes(p.name));
-    return {
-      queries,
-      terms: ["LLM", "API"],
-      location: "Boston",
-      translated: ["AI native → LLM"],
-      deferred: ["4 years"],
-    };
-  });
-  const l = await D.lock(k.ai, { jd: "AI native in Boston" }, p, 2);
-  assert.equal(l.version, 2);
-  assert.equal(l.queries.length, 2);
-  assert(l.queries.every((x) => x.endsWith("Boston")));
-  queries[1] += " high autonomy";
-  await assert.rejects(D.lock(k.ai, { jd: "Boston" }, p, 3));
-});
-test("Discovery reports retrieval, citations, name ambiguity and failure separately", () => {
-  const x = {
-    status: "Absent",
-    type: "ai",
-    text: "Other profiles",
-    sources: p.links,
-    cites: [],
-  };
-  assert.equal(D.trace(x, p).stage, "Retrieved, not cited");
-  assert.equal(D.trace({ ...x, cites: p.links }, p).stage, "Cited only");
-  assert.equal(D.trace({ ...x, sources: [] }, p).stage, "Not retrieved");
-  assert.equal(D.trace({ ...x, status: "Incomplete" }, p).stage, "Incomplete");
-  assert.equal(
-    D.capture({ ...x, text: "alias test" }, { ...p, variants: ["alias test"] })
-      .status,
-    "Review",
+  const list = A.everyone(run, profile);
+  assert.deepEqual(
+    list.map((p) => [p.name, p.where.length, p.you, p.insider]),
+    [["Ana Other", 2, false, false], ["Bo Li", 1, false, false], ["Cy Insider", 1, false, true], ["Morgan Example", 1, true, false]],
   );
-  assert.equal(D.match("https://linkedin.com/in/someone", p), "Same domain");
+  assert.equal(list[1].where[0].reason, "Too junior.");
+  assert.equal(A.exaRank(run.people, profile).rank, 2);
+  assert(A.places(run, profile).some((p) => p.place === "GitHub" && p.people === 1));
 });
-test("Comparison counts paired movements, condition drift and uncertainty", () => {
-  const row = (trial, status, stage) => ({
-    trial,
-    status,
-    q: "test",
-    summary: { stage },
-  });
-  const base = [
-    row(1, "Absent", "Not retrieved"),
-    row(2, "Found", "Recommended"),
-  ];
-  const next = [row(1, "Found", "Recommended"), base[1]];
-  assert.equal(D.compare(base, next).signal, "No clear change");
-  assert.equal(D.compare(base, next).moves["Not retrieved → Recommended"], 1);
-  next[0].model = "changed";
-  assert(D.compare(base, next).changed);
+const search = (queries, urls) => ({ type: "search", ok: true, queries, urls });
+const traced = (extra = {}) => ({
+  version: 2,
+  jd: "Lead search products as a product manager.",
+  company: "",
+  people: null,
+  searches: [
+    answer("## Recommended\n1. **Ana Other** — Led search. https://ana.example/about\n2. **Bo Li** — Built evals. https://bo.example\n\n## Considered, left out\n1. **Cy Dow** — Too senior. https://cy.example", {
+      steps: [
+        { type: "thought", text: "Plan" },
+        search(['"product manager" "agentic search" site:acme.com/blog', '"Product Manager" "Acme" "acme.com"'], ["https://ana.example/about"]),
+        search(['"Ana Other" "product manager"', '"Bo Li" linkedin'], ["https://bo.example/x", "https://ana.example/about"]),
+        { type: "open", ok: true, url: "https://cy.example" },
+      ],
+      ...extra,
+    }),
+    { kind: "broad", prompt: "p", error: "x" },
+  ],
 });
-test("Caps block before dispatch and retention removes detail, including retry history", () => {
-  let s = { limits: { run: 0.1, month: 0.15, days: 30 } };
-  D.reserve(s, 2, 0, () => {});
-  assert.throws(() => D.reserve(s, 2, 0, () => {}));
-  assert.throws(() => D.reserve(s, 3, 0, () => {}));
-  const x = {
-    time: "2000-01-01",
-    text: "snippet",
-    type: "ai",
-    status: "Absent",
-    sources: ["https://example.com"],
-    history: ["quote"],
-  };
-  s.jobs = [{ runs: [{ profile: p, rows: [x] }] }];
-  assert(D.purge(s));
-  assert(!x.text && !x.sources && !x.history);
-  assert.equal(x.summary.stage, "Not retrieved");
+test("Each person is traced to the step where they first appeared", () => {
+  const { steps, how } = A.journey(traced().searches[0]);
+  assert.deepEqual(steps.map((s) => [s.n, s.mode, s.first]), [
+    [1, "explore", ["Ana Other"]],
+    [2, "check", ["Bo Li"]],
+    [3, "open", ["Cy Dow"]],
+  ]);
+  assert.deepEqual(how["Ana Other"], { first: 1, byPage: true, checks: [2] });
+  // Bo's page arrived in the step that already searched for the name.
+  assert.deepEqual(how["Bo Li"], { first: 2, byPage: false, checks: [] });
+  assert.deepEqual(A.journey({ error: "x" }), { steps: [], how: {} });
+  const mixed = A.journey(traced({ steps: [search(['"Ana Other"', "search leads"], [])] }).searches[0]);
+  assert.equal(mixed.steps[0].mode, "both");
+  assert.equal(mixed.how["Cy Dow"].first, null);
+  const both = traced();
+  both.searches[1] = { ...both.searches[0], kind: "broad" };
+  assert.equal(A.everyone(both, profile).length, 3);
+  assert.deepEqual(A.everyone(both, profile)[0].where.map((w) => w.how.first), [1, 1]);
 });
-test("Platform recommendations use observed evidence, name credits and public document access", () => {
+test("Search phrases are compared with whole phrases on the user's pages", () => {
   const pages = [
-    { url: p.links[0], unknown: true },
-    { url: "https://devpost.com/project", text: "Alias Name" },
-    {
-      url: "https://site.example",
-      title: "Work",
-      text: "Location: Old",
-      searchAllowed: false,
-    },
-    { url: "https://github.com/profile", text: "Example" },
+    { platform: "Website", title: "Technical PM", text: "I build agentic search." },
+    { platform: "LinkedIn", text: "Worked with product managers", error: "" },
   ];
-  const r = {
-    id: "sample",
-    rows: [],
-    queries: qs,
-    profile: {
-      ...p,
-      links: pages.map((x) => x.url),
-      variants: ["Alias Name"],
-      facts: { location: "Boston" },
-    },
-    inputs: [
-      {
-        id: "experience",
-        source: "Résumé",
-        text: "Built search infrastructure enabling a 23% latency reduction.",
-      },
-      { id: "headline", text: "Engineer | Student | Developer" },
-      { id: "projects", text: "Ranking tool" },
-    ],
-    screening: { pages },
+  const on = (list) => Object.fromEntries(A.lookedFor(traced(), list, profile).words.map((w) => [w.phrase, [w.times, w.on]]));
+  assert.deepEqual(on(pages.slice(0, 1)), { "product manager": [2, []], "agentic search": [1, ["Website"]] });
+  assert.deepEqual(on(pages)["product manager"], [2, ["LinkedIn"]]);
+  const l = A.lookedFor(traced(), pages, { ...profile, links: ["https://acme.com/me"] });
+  assert.deepEqual([l.total, l.called, l.sites], [2, ["Acme", "acme.com"], [{ host: "acme.com", times: 1, you: true }]]);
+  assert.equal(A.lookedFor(traced(), [], profile).checked, false);
+});
+test("Unquoted searches use the phrases that repeat", () => {
+  const steps = [search(["product manager agentic search companies", "senior product manager for agentic search", "Ana Other product manager"], [])];
+  const l = A.lookedFor(traced({ steps }), [], profile);
+  assert.equal(l.quoted, false);
+  assert.deepEqual(l.words.map((w) => [w.phrase, w.times]), [["product manager", 2], ["agentic search", 2]]);
+});
+test("A saved three-query result still opens and is never compared", () => {
+  const old = {
+    id: "1",
+    model: "gpt-6.2-sol",
+    role: "PM",
+    jd,
+    rows: [{ query: "q", text: "1. Ana", linked: "1. Ana", cites: [], sources: [page], terms: ["t"] }, { query: "q2", error: "x" }],
+    people: { results: [{ title: "A", url: "https://linkedin.com/in/a", text: "t" }] },
   };
-  const a = D.analytics({ role: "Engineer", lock: { terms: ["search"] } }, r);
-  assert.equal(a.fixes.length, 10);
-  assert(
-    a.fixes.every(
-      (f, i) =>
-        f.after &&
-        f.basis &&
-        f.requirements.length &&
-        (!i || f.priority <= a.fixes[i - 1].priority),
-    ),
-  );
-  assert(a.surfaces[0].missing.includes("search"));
-  assert(
-    a.fixes.some(
-      (x) => x.action === "Request a change" && x.before === "Alias Name",
-    ),
-  );
-  assert(a.fixes.some((x) => x.location.includes("Document")));
-  assert(a.fixes.some((x) => x.location.includes("credit")));
-  assert(a.fixes.some((x) => x.after === "Boston"));
+  const run = A.normalize(old);
+  const look = A.overview(run, profile);
+  assert.deepEqual(look.stages.map((s) => s.stage), ["found", "failed"]);
+  assert.equal(A.everyone(run, profile).length, 1);
+  assert.equal(A.comparable(run, run), false);
+  assert.equal(A.lookedFor(run, [], profile).total, 1);
+  assert.equal(A.journey(run.searches[0]).steps[0].mode, "explore");
 });
-test("Draft calls exclude comparison data and reject invented experience", async (t) => {
-  const quote = "Implemented a retrieval benchmark using Python.";
-  t.mock.method(E, "ai", async (_, input) => {
-    assert(!input.includes("unrelated person"));
-    return {
-      edits: [
-        "Founder and product manager",
-        "Implemented a Python retrieval benchmark.",
-      ].map((after) => ({
-        after,
-        quote,
-        url: p.links[0],
-        section: "experience",
-      })),
-    };
+test("Searches carry no identity, and one failure is contained", async (t) => {
+  const sent = [];
+  t.mock.method(global, "fetch", async (url, { body }) => {
+    sent.push([url, body]);
+    if (url.includes("exa")) return Response.json({ results: [] });
+    if (body.includes("Who would be")) return new Response("", { status: 429 });
+    return Response.json({
+      status: "completed",
+      output: [
+        { type: "web_search_call", status: "completed", action: { type: "search" } },
+        { type: "message", content: [{ text: "No one found." }] },
+      ],
+    });
   });
-  const list = await D.drafts(
-    k.ai,
-    {},
-    {
-      inputs: [{ id: "experience", text: quote }],
-      screening: { pages: [{ url: p.links[0] }] },
-      profile: p,
-      queries: qs,
-      rows: [{ text: "unrelated person" }],
-    },
-  );
-  assert.equal(list.length, 1);
+  const run = await A.search({ model: "gpt-6.2-sol", keys: { openai: "k", exa: "e" }, job, profile });
+  assert(!sent.some(([, b]) => /morgan/i.test(b)));
+  assert(sent.some(([, b]) => b.includes(jd)));
+  assert.equal(sent.filter(([, b]) => /job \(2 to 5 years\)/.test(b)).length, 2);
+  assert.match(run.searches[1].error, /rate or credit limit/);
+  assert.equal(A.overview(run, profile).headline, "AI search didn’t find you.");
 });
-test("Claude records plans, results and citations while Grok retains answer-level coverage", async (t) => {
-  const keys = { claude: "fixture", grok: "fixture" };
-  t.mock.method(global, "fetch", async (url, opt) => {
-    const req = JSON.parse(opt.body);
-    assert(!opt.body.includes(p.name));
-    const c = url.includes("anthropic");
-    if (!c)
-      assert.deepEqual(
-        req.tools.map((z) => z.type),
-        ["web_search", "x_search"],
-      );
-    return {
-      ok: true,
-      json: async () =>
-        c
+
+test("Exa's query drops the employer's name and states the level", () => {
+  const q = A.exaQuery({ jd: "Exa builds search. Example work at Exa.", company: "Exa", level: "2 to 5 years" });
+  assert.equal(q, "People at this level: 2 to 5 years.\n\nthe company builds search. Example work at the company.");
+  assert.equal(A.exaQuery({ jd, company: "", level: "Not stated" }), jd);
+});
+test("Peers are compared before executives", async () => {
+  const text = "Worked on search relevance and evaluation. ".repeat(10);
+  const run = {
+    version: 2,
+    company: "",
+    searches: [
+      answer("## Recommended\n1. **Al Boss** — Co-founder and CEO. https://a.example\n2. **Bo Peer** — Product manager. https://b.example\n3. **Cy Peer** — Engineer. https://c.example", {
+        steps: ["a", "b", "c"].map((x) => ({ type: "open", ok: true, url: `https://${x}.example`, text })),
+      }),
+    ],
+    people: null,
+  };
+  assert.deepEqual((await A.references(run, profile, {})).map((r) => r.name), ["Bo Peer", "Cy Peer", "Al Boss"]);
+});
+
+/* Fit check */
+const refs = ["Ana Other", "Bo Li"].map((name, i) => ({
+  id: "R" + (i + 1),
+  name,
+  url: "https://ref.example/" + i,
+  text: name + " ran weekly evaluations. ".repeat(20),
+}));
+const own = [{ platform: "Website", url: page, text: "Morgan Example built search. morgan@x" }];
+test("The comparison hides names and maps the answer back", async () => {
+  for (let n = 0; n < 12; n++) {
+    let me;
+    const fit = await A.fitCheck(
+      async (input) => {
+        assert(!/Morgan|Ana|Li\b|ref\.example/.test(input));
+        const { candidates } = JSON.parse(input.slice(input.indexOf('{"job"')));
+        me = candidates.find((c) => c.text.includes("built search")).id;
+        const rest = candidates.map((c) => c.id).filter((id) => id !== me);
+        return {
+          ranking: [rest[0], me, rest[1]],
+          candidates: [{ id: me, strongest: "Built search.", missing: "No metrics." }],
+          requirements: [
+            { requirement: "measure retrieval coverage", strong: rest, partial: [me] },
+            { requirement: "ten years of Rust", strong: [me] },
+          ],
+        };
+      },
+      { run: { jd, refs }, pages: own, profile },
+    );
+    assert.deepEqual([fit.rank, fit.total, fit.missing], [2, 3, "No metrics."]);
+    assert.equal(fit.people[1].you, true);
+    assert.deepEqual(fit.requirements, [
+      { requirement: "measure retrieval coverage", you: "partial", others: 2 },
+    ]);
+  }
+  await assert.rejects(
+    A.fitCheck(async () => ({ ranking: ["A"] }), { run: { jd, refs }, pages: own, profile }),
+    /incomplete/,
+  );
+  assert.equal(await A.fitCheck(null, { run: { jd, refs: [] }, pages: own, profile }), null);
+});
+test("The finding separates being found from fitting", () => {
+  const run = { version: 2, searches: [answer("1. Ana")], people: null };
+  const detail = (rank) => A.overview({ ...run, fit: { rank, total: 6 } }, profile).detail;
+  assert.match(detail(2), /2 of 6.*being found, not how well/);
+  assert.match(detail(6), /clearer evidence/);
+});
+
+/* Suggestions */
+const sources = [
+  {
+    id: "S1",
+    url: "https://morgan.example/",
+    title: "Home",
+    platform: "Website",
+    text: "I work on search. My retrieval system returned results for 31% of slow queries.",
+  },
+];
+const edit = {
+  source: "S1",
+  location: "Headline",
+  before: "I work on search.",
+  after: "I built a retrieval system that returned results for 31% of slow queries.",
+  why: "The headline hides the result.",
+  requirement: "measure retrieval coverage",
+  evidence: [{ source: "S1", quote: "returned results for 31% of slow queries" }],
+};
+test("Edits need an exact location, a real requirement and quoted evidence", () => {
+  const passes = (x) => A.checkEdits([{ ...edit, ...x }], sources, jd).length;
+  assert.equal(passes({}), 1);
+  assert.equal(passes({ before: "I manage search." }), 0);
+  assert.equal(passes({ requirement: "ten years of Rust" }), 0);
+  assert.equal(passes({ evidence: [] }), 0);
+  assert.equal(passes({ evidence: [{ source: "S1", quote: "led a team" }] }), 0);
+  assert.equal(passes({ after: "My system lifted conversion by 64%." }), 0);
+  assert.equal(passes({ after: "" }), 0);
+  assert.equal(passes({ after: "", question: "How did you measure it?" }), 1);
+  assert.equal(A.checkEdits([edit, edit], sources, jd).length, 1);
+});
+test("The review sees no rationale, and only accepted edits remain", async () => {
+  const run = { version: 2, jd, searches: [answer("1. Ana")], refs };
+  const pages = [...sources, { url: "https://linkedin.com/in/morgan-ex", platform: "LinkedIn", text: "Recovered 38% of slow queries." }];
+  const go = (decisions, facts) => {
+    const sent = [];
+    return A.suggest(
+      async (input) => {
+        sent.push(input);
+        return sent.length === 1
           ? {
-              stop_reason: "end_turn",
-              content: [
-                { type: "server_tool_use", input: { query: "search" } },
-                {
-                  type: "web_search_tool_result",
-                  content: [{ url: p.links[0], title: "profile" }],
-                },
-                {
-                  type: "text",
-                  text: "Other profiles",
-                  citations: [{ url: p.links[0] }],
-                },
+              edits: [edit],
+              comparisons: [
+                { ref: "R1", topic: "Evaluation", theirs: "ran weekly evaluations", yours: "", difference: "Names a method.", idea: "Lead with the 31% result." },
+                { ref: "R1", topic: "Invented", theirs: "won an award", yours: "", difference: "x" },
+                { ref: "R2", topic: "Number", theirs: "ran weekly evaluations", difference: "y", idea: "Say 80% improved." },
               ],
             }
-          : {
-              status: "completed",
-              output: [
-                {
-                  content: [
-                    {
-                      text: "Other profiles",
-                      annotations: [{ url: p.links[0] }],
-                    },
-                  ],
-                },
-              ],
-            },
-    };
-  });
-  const c = await E.result("claude", qs[0], p, keys),
-    g = await E.result("grok", qs[0], p, keys);
-  assert.equal(c.calls[0].query, "search");
-  assert.equal(c.snippets[0].rank, 1);
-  assert.equal(c.status, "Cited only");
-  assert.equal(D.trace(g, p).uncertain, true);
-  assert.equal(g.status, "Cited only");
-});
-test("Unverifiable responses and provider errors are incomplete", async (t) => {
-  t.mock.method(global, "fetch", async () => ({
-    ok: true,
-    json: async () => ({ status: "completed", content: [] }),
-  }));
-  for (const type of ["grok", "claude"])
-    assert.equal((await E.result(type, qs[0], p, {})).status, "Incomplete");
-});
-
-const V = require("./evaluation.cjs");
-const samplePerson = {
-  name: "Casey Example",
-  links: ["https://example.org/me"],
-  variants: ["Case Example"],
-};
-const sampleJob = {
-  id: "jd",
-  lock: { version: 1, queries: qs, terms: ["ranking", "search"] },
-  runs: [],
-};
-const evItem = () => ({
-  ...V.itemsFor(sampleJob, samplePerson)[0],
-  version: 1,
-});
-const logged = (x, i = evItem()) =>
-  V.logRows({ id: "r", time: "2026-01-01" }, i, {
-    type: "exa",
-    trial: 1,
-    ...x,
-  });
-test("Participants require consent, snapshots version changed labels and query text", () => {
-  const input = { name: "Test Person", links: "https://person.example/me" };
-  assert.throws(() => V.person(input), /permission/);
-  const other = V.person({ ...input, consent: "on" });
-  const s = {
-    profile: structuredClone(samplePerson),
-    jobs: [structuredClone(sampleJob)],
-    people: [other],
-  };
-  const a = { pair_jd_self: "on", ["pair_jd_" + other.id]: "on" };
-  const first = V.create(s, a);
-  assert.equal(first.items.length, 6);
-  assert.deepEqual(
-    first.items.slice(0, 3).map((i) => i.detail),
-    ["detailed", "plain", "plain"],
-  );
-  assert.equal(V.create(s, a).version, 1);
-  other.links[0] += "/new";
-  assert.equal(V.create(s, a).version, 2);
-  assert.equal(first.items.at(-1).urls[0], input.links);
-  s.jobs[0].lock.queries[1] += " platforms";
-  assert.equal(V.create(s, a).version, 3);
-  assert.equal(first.items[1].query, qs[1]);
-});
-test("Success, MRR and repeat spread use first matching rank, including empty trials", () => {
-  const hit = { url: samplePerson.links[0] + "?utm_source=test" };
-  const rows = [
-    ...logged({ list: [{ url: "https://example.org/other" }, hit, hit] }),
-    ...logged({ trial: 2, list: [] }),
-    ...logged({ trial: 3, status: "Incomplete", error: "timeout" }),
-  ];
-  assert.equal(rows[0].matchType, "same domain");
-  assert.equal(rows[0].match, false);
-  const a = V.summarize(rows),
-    g = a.groups[0];
-  assert.equal(g.n, 2);
-  assert.equal(g.failed, 1);
-  assert.equal(g.scores.s1.mean, 0);
-  assert.equal(g.scores.s3.mean, 0.5);
-  assert.equal(g.scores.s10.mean, 0.5);
-  assert.equal(g.scores.mrr.mean, 0.25);
-  assert.equal(g.scores.s3.spread, Math.sqrt(0.5));
-  assert.equal(g.scores.citation, undefined);
-  assert.equal(g.scores.recommendation, undefined);
-  assert.equal(a.failures.length, 2);
-});
-test("No citation order inferred as search rank. Conditional citation excludes nonretrieval", () => {
-  const base = {
-    type: "ai",
-    sources: samplePerson.links,
-    text: "No candidates listed.",
-    hasSources: true,
-  };
-  const rows = [
-    ...logged(base),
-    ...logged({
-      ...base,
-      trial: 2,
-      text: "1. Casey Example — Engineer",
-      cites: samplePerson.links,
-    }),
-    ...logged({ ...base, trial: 3, sources: [] }),
-  ];
-  const a = V.summarize(rows).groups[0];
-  assert.equal(a.scores.mrr, undefined);
-  assert.equal(a.scores.citation.mean, 0.5);
-  assert.equal(a.scores.citation.n, 2);
-  assert.equal(a.scores.recommendation.mean, 1 / 3);
-  assert.equal(rows[0].failure, "Retrieved but not cited");
-  assert.equal(rows[1].failure, null);
-  assert.equal(rows[2].failure, "Not retrieved");
-});
-test("Identity confusion precedes drift, errors override all other tags", () => {
-  const x = {
-    type: "claude",
-    calls: [{ query: "football coaches" }],
-    snippets: [
-      { title: "Casey Example", url: "https://different.example/", rank: 1 },
-    ],
-  };
-  assert.equal(logged(x)[0].failure, "Identity confusion");
-  assert.equal(logged({ ...x, snippets: [] })[0].failure, "Query drift");
-  assert.equal(logged({ ...x, error: "timeout" })[0].failure, "Incomplete run");
-  assert.equal(
-    logged({
-      ...x,
-      snippets: [{ url: "https://example.org/me?id=another" }],
-    })[0].match,
-    false,
-  );
-});
-test("Matched evaluation versions only. Log alone reproduces deltas after retention", () => {
-  const a = { version: 1, id: "r", log: logged({ list: [] }) },
-    b = {
-      version: 1,
-      id: "s",
-      log: logged({ list: [{ url: samplePerson.links[0] }] }).map((z) => ({
-        ...z,
-        runId: "s",
-      })),
-    };
-  const set = { version: 1, runs: [a, b] };
-  assert.equal(V.report(set, b).groups[0].delta.s1, 1);
-  V.purge({ evaluations: [set] }, true);
-  assert.equal(b.log[0].url, null);
-  assert.equal(V.report(set, b).groups[0].delta.mrr, 1);
-  b.version = 2;
-  assert.throws(() => V.report(set, b), /versions/);
-  assert.throws(() => V.summarize([...a.log, ...b.log]));
-});
-test("Group evaluation shares provider requests without sending participant information", async (t) => {
-  const a = V.person({
-    name: "Ally Person",
-    links: "https://ally.example/",
-    consent: "on",
-  });
-  const s = { jobs: [sampleJob], profile: samplePerson, people: [a] };
-  const set = V.create(s, { pair_jd_self: "on", ["pair_jd_" + a.id]: "on" });
-  const calls = t.mock.method(E, "result", async (type, q, p) => {
-    assert.deepEqual(p.links, []);
-    assert(qs.includes(q));
-    return { status: "Absent", text: "No results", sources: [], cites: [] };
-  });
-  await V.execute(s, set, { ai: k.ai }, 2, () => {});
-  assert.equal(calls.mock.callCount(), 6);
-  assert.equal(set.runs[0].log.length, 12);
-  assert.equal(V.report(set, set.runs[0]).groups.length, 2);
-});
-test("Personal history reuses frozen labels until the profile changes", () => {
-  const s = {},
-    j = structuredClone(sampleJob);
-  function sample(id) {
-    return {
-      id,
-      profile: structuredClone(samplePerson),
-      time: "2026-01-01",
-      queries: qs,
-      rows: qs.map((q) => ({ q, type: "exa", list: [], status: "Absent" })),
-    };
-  }
-  const a = sample("a"),
-    b = sample("b"),
-    c = sample("c");
-  V.attach(s, j, a);
-  V.attach(s, j, b);
-  V.attach(s, j, b);
-  assert.equal(s.evaluations[0].runs.length, 2);
-  c.profile.variants.push("Another alias");
-  V.attach(s, j, c);
-  assert.equal(c.evalVersion, 2);
-  assert.equal(s.evaluations[1].runs.length, 1);
-});
-test("A pilot with 3 participants and 30 queries fits one local set and enforces the cap", async (t) => {
-  const people = ["One", "Two"].map((name, i) =>
-    V.person({
-      name: "Tester " + name,
-      consent: "on",
-      links: "https://test.example/" + i,
-    }),
-  );
-  const jobs = Array.from({ length: 10 }, (_, i) => ({
-    ...sampleJob,
-    id: "job" + i,
-    lock: { ...sampleJob.lock, queries: qs.map((q) => q + " in market " + i) },
-  }));
-  const s = { people, jobs, profile: samplePerson };
-  const set = V.create(
-    s,
-    Object.fromEntries(
-      jobs.flatMap((j) =>
-        ["self", ...people.map((p) => p.id)].map((id) => [
-          "pair_" + j.id + "_" + id,
-          "on",
-        ]),
-      ),
-    ),
-  );
-  assert.equal(set.items.length, 90);
-  assert.equal(V.overview(s)[0].queries, 30);
-  const calls = t.mock.method(E, "result", async () => ({
-    list: [],
-    status: "Absent",
-  }));
-  await assert.rejects(
-    V.execute(s, set, k, 3, () => {}),
-    /cap exceeded/,
-  );
-  assert.equal(calls.mock.callCount(), 0);
-  s.limits = { run: 6, month: 10, days: 30 };
-  await V.execute(s, set, k, 3, () => {});
-  assert.equal(calls.mock.callCount(), 180);
-  assert.equal(set.runs[0].log.length, 540);
-});
-
-const Search8 = require("./search.cjs");
-test("Automatic shortlists need a matching citation and a positive list entry", () => {
-  const x = {
-    type: "ai",
-    text: "2. **" + p.name + "** " + p.links[0],
-    cites: p.links,
-    sources: p.links,
-    status: "Review",
-  };
-  const listed = Search8.classify({ ...x }, p);
-  assert.equal(listed.status, "Found");
-  assert.equal(listed.rank, 2);
-  assert.equal(
-    Search8.classify({ ...x, cites: ["https://example.org/"] }, p).status,
-    "Review",
-  );
-  assert.equal(
-    Search8.classify({ ...x, text: "Not recommended: " + p.name }, p).status,
-    "Review",
-  );
-  assert.equal(
-    Search8.classify({ ...x, text: "No matches" }, p).status,
-    "Cited only",
-  );
-});
-test("Run search isolates models and methods, reuses queries, and needs no edit log", async (t) => {
-  const B = require("./providers.cjs"),
-    s = { profile: p, jobs: [] },
-    j = {
-      id: "j",
-      company: "Example",
-      role: "Engineer",
-      jd: "Find engineers",
-      runs: [],
-    };
-  const keys = { claude: "example", exa: "example" };
-  const gen = [],
-    calls = [],
-    exa = [];
-  const plan = [
-    "Find software engineers building search infrastructure and LLM applications with API integrations, retrieval benchmarks and indexing expertise",
-    "Search engineers building APIs",
-  ];
-  t.mock.method(E, "inspect", async (url) => ({
-    url,
-    text: "Search engineering",
-  }));
-  t.mock.method(B, "json", async (type, key, input) => {
-    assert.equal(type, "claude");
-    if (input.includes("shortlist")) {
-      assert.match(input, /built ranking/);
-      return { shortlist: [2, 1] };
-    }
-    assert(!input.includes(p.name));
-    gen.push(input);
-    return { queries: plan };
-  });
-  t.mock.method(E, "result", async (type, q) => {
-    calls.push(type);
-    return { type, q, text: "None", status: "Absent", sources: [], cites: [] };
-  });
-  t.mock.method(E, "exa", async (key, q, detailed) => {
-    exa.push(q);
-    assert(detailed);
-    return [
-      { title: p.name, url: p.links[0], evidence: "built ranking" },
-      { title: "Other", url: "https://example.org/" },
-    ];
-  });
-  const run = (method) =>
-    Search8.run(s, j, keys, { model: B.models.claude, method }, () => {});
-  const a = await run("native");
-  assert.equal(calls.length, 2);
-  assert(calls.every((c) => c === "claude"));
-  assert.equal(exa.length, 0);
-  const b = await run("exa");
-  assert.equal(calls.length, 2);
-  assert.equal(exa.length, 2);
-  assert.equal(b.rows[0].rank, 2);
-  const log = s.evaluations.find((e) => e.version === b.evalVersion).runs[0]
-    .log;
-  assert.equal(log.length, 4);
-  assert.equal(log[0].rank, 1);
-  assert(log[0].recommended);
-  const again = await run("native");
-  assert.equal(gen.length, 1);
-  assert.match(gen[0], /exactly two/);
-  assert.deepEqual(a.queries, plan);
-  assert(Search8.compatible(a, again));
-  assert(!Search8.compatible(a, b));
-  assert.deepEqual(a.queries, b.queries);
-  assert.equal(again.rows.length, 2);
-  s.profile = { ...p, links: ["https://example.org/changed"] };
-  assert(!Search8.compatible(a, await run("native")));
-});
-test("Missing provider credentials cannot silently fall back to another model", async () => {
-  const s = { profile: p },
-    j = { jd: "JD", runs: [] };
-  await assert.rejects(
-    Search8.run(s, j, k, { model: "unsupported", method: "native" }),
-    /Select a model/,
-  );
-  await assert.rejects(
-    Search8.run(s, j, { ai: k.ai }, { model: E.model, method: "exa" }),
-    /Exa/,
-  );
-  assert.equal(j.runs.length, 0);
-});
-
-const Opt = require("./optimize.cjs");
-function comparisonRun() {
-  return {
-    id: "test",
-    queries: qs,
-    profile: p,
-    screening: { pages: [{ url: p.links[0], unknown: true }] },
-    inputs: [
-      {
-        id: "experience",
-        text: "Built search evaluation benchmarks that measured relevance.",
+          : { decisions };
       },
-    ],
-    rows: qs.map((q) => ({
-      q,
-      trial: 1,
-      type: "ai",
-      method: "exa",
-      status: "Absent",
-      snippets: [
-        {
-          url: "https://example.com/other",
-          title: "PRIVATE_FIXTURE search evaluation",
-          snippet: "ranking",
-        },
-        { url: "https://example.org/other", title: "Marketing director" },
-      ],
-      shortlist: [1],
-      filterReason: "Looked for demonstrated search experience.",
-    })),
+      { run, pages, profile, fit: null, facts },
+    ).then((r) => ({ ...r, sent }));
   };
-}
-test("Query analysis distinguishes explicit filtering from native page evidence", () => {
-  const r = comparisonRun();
-  r.rows.push({
-    ...r.rows[0],
-    trial: 2,
-    error: "timeout",
-    status: "Incomplete",
-  });
-  r.rows[1] = {
-    ...r.rows[1],
-    method: "native",
-    text: "1. Test profile [project](https://example.com/other)",
-    cites: ["https://example.org/other"],
-  };
-  const [exa, native] = Opt.analyze(r);
-  assert.equal(exa.usable, 1);
-  assert.equal(exa.explicit, true);
-  assert.equal(exa.returned.count, 2);
-  assert.equal(exa.selected.count, 1);
-  assert.equal(exa.other.count, 1);
-  assert.equal(native.explicit, false);
-  assert.equal(native.selected.count, 1);
-  assert.deepEqual(native.selected.terms, [["search", 1]]);
-  assert(!JSON.stringify(exa).includes("PRIVATE_FIXTURE"));
-});
-test("Optimizer uses selected model and per-query aggregates, preserves original run, rejects invented experience", async (t) => {
-  const r = comparisonRun(),
-    before = structuredClone(r),
-    B = require("./providers.cjs");
-  t.mock.method(B, "json", async (type, key, input, id) => {
-    assert.equal(type, "grok");
-    assert.equal(id, B.models.grok);
-    assert.equal(key, "mock");
-    assert(!input.includes("PRIVATE_FIXTURE"));
-    assert(!input.includes("example.org/other"));
-    const data = JSON.parse(input.split("\n").at(-1));
-    assert.equal(data.observations[1].candidates.recommended.length, 1);
-    assert.equal(data.observations[2].candidates.filtered.length, 1);
-    return {
-      explanations: [1, 2, 3].map((queryIndex) => ({
-        queryIndex,
-        intent: "Intent",
-        filter: "Evidence",
-        advice: "Advice",
-      })),
-      edits: [
-        "Founded a team as product manager.",
-        "Measured relevance by building search evaluation benchmarks.",
-      ].map((after) => ({
-        queryIndex: 3,
-        after,
-        why: "Makes the method clear",
-        quote: r.inputs[0].text,
-        section: "experience",
-        url: p.links[0],
-      })),
-    };
-  });
-  const out = await Opt.generate(
-    { grok: "mock" },
-    { jd: "Search engineer" },
-    r,
-    B.models.grok,
+  const ok = await go([{ id: 0, decision: "accept" }]);
+  assert.equal(ok.edits[0].after, edit.after);
+  assert.deepEqual(ok.comparisons.map((c) => [c.topic, !!c.idea]), [["Evaluation", true], ["Number", false]]);
+  assert(!ok.sent[1].includes(edit.why));
+  const asked = await go([{ id: 0, decision: "ask", question: "Was it 31%?" }]);
+  assert.equal(asked.edits[0].after, undefined);
+  assert.equal(asked.edits[0].question, "Was it 31%?");
+  assert.equal((await go([])).edits.length, 0);
+  // Reason labels come from a fixed list and point at people in the answer.
+  let asked2 = "";
+  const labelled = await A.suggest(
+    async (input) => ((asked2 = input), { reasons: [{ id: "P1", kind: "work" }, { id: "P3", kind: "level" }, { id: "P2", kind: "looks" }, { id: "P9", kind: "role" }] }),
+    { run: { ...traced(), refs }, pages, profile, fit: null, looked: { words: [{ phrase: "product manager", on: [] }, { phrase: "search", on: ["Website"] }] } },
   );
-  assert.equal(out.drafts.length, 1);
-  assert.equal(out.drafts[0].queryIndex, 3);
-  assert.equal(out.optimization.explanations.length, 3);
-  assert.deepEqual(r, before);
-  await assert.rejects(Opt.generate({}, {}, r, B.models.grok), /connected/);
-});
-test("Technical suggestions trace phrases to evidence and scope crawler edits to a website", () => {
-  const r = comparisonRun();
-  r.screening.pages[0].searchAllowed = false;
-  const cards = Opt.technical(r, Opt.analyze(r));
-  assert(cards.some((c) => c.queryIndex && c.copy === r.inputs[0].text));
-  assert(!cards.some((c) => c.copy?.includes("OAI-SearchBot")));
-  r.screening.pages.push({
-    url: "https://example.com/profile",
-    searchAllowed: false,
-  });
-  const site = Opt.technical(r, Opt.analyze(r));
-  assert(
-    site.some(
-      (c) =>
-        c.copy?.includes("Allow: /profile$") &&
-        c.refs[0][1].includes("openai.com"),
-    ),
-  );
-  assert(site.some((c) => c.copy?.includes("ProfilePage")));
-  assert(site.every((c) => c.refs.length));
-});
-test("Search criterion is captured separately and cannot qualify as a candidate", () => {
-  const row = Search8.classify(
-    {
-      type: "ai",
-      status: "Absent",
-      text: "No candidates.\nFILTER: Required a documented project.",
-      cites: [],
-    },
-    p,
-  );
-  assert.equal(row.filterReason, "Required a documented project.");
-  assert.equal(row.text, "No candidates.");
-});
-test("Own retrieved profile omitted from Exa is distinguished from an absent URL", () => {
-  const r = comparisonRun();
-  r.rows[0].snippets[1].url = p.links[0];
-  const a = Opt.analyze(r);
-  assert.equal(a[0].attempts[0].outcome, "Filtered out");
-  assert.equal(a[1].attempts[0].outcome, "No matching link");
-  assert.deepEqual(a[0].other.platforms, [["LinkedIn", 1]]);
+  assert.deepEqual(labelled.labels, [{ search: "full", name: "Ana Other", kind: "work" }, { search: "full", name: "Cy Dow", kind: "level" }]);
+  assert.match(asked2, /"missing":\["product manager"\]/);
+  // A disputed number never reaches new text, whatever the model writes.
+  const disputed = [{ fact: "Recovered", status: "different", values: [{ value: "31%" }, { value: "38%" }] }];
+  assert.equal((await go([{ id: 0, decision: "accept" }], disputed)).edits.length, 0);
 });
 
-test("Native comparison ignores job postings and preserves candidate work and outcomes together", () => {
-  const r = comparisonRun();
-  r.rows = r.rows.map((x, i) => ({
-    q: x.q,
-    trial: 1,
-    type: "ai",
-    status: "Absent",
-    cites: ["https://example.org/alex", "https://example.org/other"],
-    text:
-      i === 0
-        ? "I couldn't identify specific individuals. Here are job openings instead.\n1. **Product Manager at Sample** is hiring."
-        : "1. **Alex Sample**, product manager, improved conversion with AI search by 29%. https://example.org/alex\n2. **Other Person**, software engineer, developed APIs. https://example.org/other",
-  }));
-  const [ads, people] = Opt.analyze(r);
-  assert(ads.candidates.jobListings);
-  assert.deepEqual(ads.candidates.recommended, []);
-  const first = people.candidates.recommended[0];
-  assert.equal(first.role, "product manager");
-  assert(first.measures.includes("conversion"));
-  assert(!first.work.includes("developer tools"));
-  assert(!JSON.stringify(people.candidates).match(/Alex|Sample|29%/));
-  assert.equal(people.candidates.filtered.length, 0);
-});
-test("One platform card per point preserves bullet numbers and merges technical advice", () => {
-  const base = {
-    platform: "LinkedIn",
-    url: p.links[0],
-    section: "experience",
-    location: "LinkedIn · Engineer · Bullet 1",
-    proof: "Measured search relevance in the product.",
-    after: "Search relevance improved by 5%.",
-  };
-  const f = [
-    base,
-    {
-      ...base,
-      location: "LinkedIn · Other heading",
-      after: "I measured relevance.",
-    },
-    {
-      ...base,
-      location: "LinkedIn · Engineer · Bullet 2",
-      after: "Search relevance improved by 15%.",
-      proof: "The new tool raised relevance by 15%.",
-    },
-    {
-      ...base,
-      section: "about",
-      location: "LinkedIn · Full About section",
-      after: "I work in search.",
-    },
-  ];
-  const list = Opt.consolidate(
-    f,
-    [
-      {
-        url: p.links[0],
-        title: "Use “search” in LinkedIn About",
-        copy: "I work in search.",
-        refs: [Opt.docs.language],
-      },
-    ],
-    [],
-  );
-  assert.equal(list.length, 3);
-  assert(list[1].title.endsWith("Bullet 2"));
-  assert(list[2].note.includes("search"));
-  assert.equal(list[2].refs.length, 1);
-});
-test("A saved three-query job runs its first two once each without changing its historical plan", async (t) => {
-  const calls = [],
-    j = { id: "t", jd: "JD", lock: { queries: qs, version: 1 }, runs: [] },
-    s = { profile: p };
-  t.mock.method(E, "inspect", async (url) => ({ url, unknown: true }));
-  t.mock.method(E, "result", async (type, q) => {
-    calls.push(q);
-    return { type, q, text: "No people found", status: "Absent", cites: [] };
+/* Server */
+test("The server guards requests, hides keys and enforces the limit", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "visibility-"));
+  const port = 20000 + Math.floor(Math.random() * 20000),
+    base = "http://127.0.0.1:" + port;
+  const env = { ...process.env, PORT: port, JOB_SEARCH_AEO_DATA: dir };
+  for (const k of ["OPENAI", "ANTHROPIC", "XAI", "EXA"])
+    delete env[k + "_API_KEY"];
+  const child = spawn(process.execPath, [path.join(__dirname, "server.cjs")], {
+    env,
   });
-  const r = await Search8.run(
-    s,
-    j,
-    k,
-    { model: E.model, method: "native" },
-    () => {},
-  );
-  assert.deepEqual(calls, qs.slice(0, 2));
-  assert.equal(j.lock.queries.length, 3);
-  assert.equal(r.version, 2);
-  assert.equal(r.trials, 1);
-  assert.equal(s.spend.amount, 100);
-  assert.equal(s.evaluations[0].items.length, 2);
-});
-
-test("Comparison ties the right person's evidence to a source bullet before writing", async (t) => {
-  const r = comparisonRun(),
-    B = require("./providers.cjs");
-  const quote =
-    "Implemented product search suggestions that recovered 42% of failed searches.";
-  r.inputs[0].text =
-    quote + "\nImplemented a security feature for account recovery.";
-  r.rows[1] = {
-    q: qs[1],
-    type: "ai",
-    method: "native",
-    trial: 1,
-    status: "Absent",
-    cites: ["https://example.org/alex", "https://example.org/dana"],
-    text: [
-      "1. **Alex Fixture**, product manager, implemented AI search to reduce zero search results by 91% and improve conversion. https://example.org/alex",
-      "2. **Dana Person**, engineer, implemented AI search to reduce failed searches. https://example.org/dana",
-      "3. **Morgan Example**, product manager, implemented product search to recover failed searches.",
-      "4. **Example Team**, product manager, implemented product search to recover failed searches.",
-    ].join("\n"),
-  };
-  const after =
-    "Recovered 42% of failed searches by implementing product search suggestions.";
-  t.mock.method(B, "json", async (type, k, input) => {
-    const { comparisons, observations } = JSON.parse(input.split("\n").at(-1));
-    assert.equal(observations[1].candidates.recommended.length, 2);
-    assert.equal(comparisons.length, 1);
-    const m = comparisons[0];
-    assert.equal(m.quote, quote);
-    assert.equal(m.peer.role, "product manager");
-    assert.equal(
-      m.peer.wording["unsuccessful searches"],
-      "zero search results",
-    );
-    assert(m.peerOnly.includes("conversion"));
-    assert(!input.includes("Alex Fixture") && !input.includes("91%"));
-    const draft = {
-      queryIndex: "2",
-      comparisonId: m.id,
-      quote,
-      section: "experience",
-      url: p.links[0],
-      why: "Generic",
-      after,
-    };
-    return {
-      explanations: [],
-      edits: [
-        { ...draft, after: "Reduced zero search results by 42%." },
-        { ...draft, after: after + " Improved conversion." },
-        { ...draft, after: after + " Informed product prioritization." },
-        { ...draft, after: "Reduced failed searches by 42%." },
-        { ...draft, comparisonId: "different", after: after + " Other." },
-        { ...draft, queryIndex: 3, after: after + " Wrong query." },
-        draft,
-      ],
-    };
+  t.after(() => {
+    child.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
-  const out = await Opt.generate(
-    { grok: "mock" },
-    { jd: "Search product management", role: "Product Manager" },
-    r,
-    B.models.grok,
-  );
-  assert.equal(out.drafts.length, 1);
-  assert.equal(out.drafts[0].after, after);
-  assert.match(
-    out.drafts[0].why,
-    /product manager.*zero search results.*42% of failed searches/,
-  );
-  assert.equal(out.optimization.compared, 1);
-});
-test("Broad keyword overlap, rejected profiles and job listings do not create comparison matches", () => {
-  const r = comparisonRun(),
-    C = require("./comparison.cjs");
-  r.inputs[0].text =
-    "Implemented a product search tool to recover failed searches.";
-  r.rows[1].snippets = [
-    {
-      url: "https://example.org/a",
-      title: "CEO working on AI search and security adoption.",
-    },
-    {
-      url: "https://example.org/b",
-      title:
-        "Product manager, implemented product search to recover failed searches.",
-    },
-  ];
-  const job = { role: "Product manager", jd: "AI search" };
-  assert.deepEqual(C.rank(job, Opt.analyze(r), r.inputs), []);
-  r.rows[1].shortlist = [2];
-  const matched = C.rank(job, Opt.analyze(r), r.inputs);
-  assert.equal(matched.length, 1);
-  assert.equal(matched[0].queryIndex, 2);
-  r.rows[1].expired = true;
-  assert.deepEqual(C.rank(job, Opt.analyze(r), r.inputs), []);
-});
-
-test("Experience labels come from a unique source bullet and reset at the next role", () => {
-  const text = [
-    "Software Developer",
-    "Jan 2018 - Feb 2020",
-    "• Shipped internal tools.",
-    "Infrastructure Engineer",
-    "Full-time",
-    "Sep 2021 - Jun 2023",
-    "Hybrid",
-    "• Built a monitoring system.",
-    "",
-    "• Reduced errors in mobile applications by 21%.",
-  ].join("\n");
-  assert.equal(
-    R.experienceLocation(text, "Reduced errors in mobile applications by 21%."),
-    "Infrastructure Engineer · Bullet 2",
-  );
-  assert.equal(
-    R.experienceLocation(text, "• Shipped internal tools."),
-    "Software Developer · Bullet 1",
-  );
-  assert.equal(
-    R.experienceLocation(
-      text + "\n• Shipped internal tools.",
-      "Shipped internal tools.",
-    ),
-    undefined,
-  );
-  assert.equal(
-    R.experienceLocation(
-      "No heading\n• Built a monitoring system.",
-      "Built a monitoring system.",
-    ),
-    undefined,
-  );
-  const edits = D.validateEdits(
-    {
-      edits: [
-        {
-          url: p.links[0],
-          section: "experience",
-          location: "Wrong role · Bullet 4",
-          quote: "Reduced errors in mobile applications by 21%.",
-          after: "Reduced mobile application errors by 21%.",
-          why: "Clarifies the result.",
-        },
-      ],
-    },
-    [{ id: "experience", text }],
-    [{ url: p.links[0] }],
-  );
-  assert.equal(edits[0].location, "Infrastructure Engineer · Bullet 2");
-});
-test("A blocked LinkedIn page doesn't turn saved work into an access warning or an unchanged draft", () => {
-  const r = comparisonRun();
-  const job = { role: "Engineer", jd: "Design quality metrics." };
-  r.inputs[0].text = [
-    "Platform Engineer",
-    "Feb 2022 - Present",
-    "• Fixed issues.",
-    "• Designed quality metrics for reliability dashboards.",
-    "• Improved release efficiency by reducing deployment time by 35% using automated tests.",
-  ].join("\n");
-  r.inputs[0].source = "LinkedIn export · Experience";
-  r.queries = ["Platform engineer quality metrics"];
-  r.plan = { terms: ["quality metrics", "deployment", "tests"] };
-  r.rows = [];
-  const result = D.analytics(job, r);
-  Opt.enrich(r, result, job);
-  const items = result.suggestions.filter((e) => e.platform === "LinkedIn");
-  assert(
-    !JSON.stringify(items).match(
-      /Signed-out access|selectable public text|Public work example|Profile links|Document to public/,
-    ),
-  );
-  const bullet = items.find((x) => x.title === "Platform Engineer · Bullet 3");
-  assert.equal(
-    bullet.after,
-    "Reduced deployment time by 35% using automated tests.",
-  );
-  assert.notEqual(bullet.before, bullet.after);
-  assert(
-    items.some(
-      (f) =>
-        f.title === "Platform Engineer · Bullet 2" &&
-        !f.after &&
-        f.note.includes("Move"),
-    ),
-  );
-});
-test("Short candidate insights use specific evidence and only compare explicitly omitted profiles", () => {
-  const r = comparisonRun();
-  const row = r.rows[0];
-  row.snippets[0].title =
-    "Product manager who measured conversion rates for AI search";
-  row.snippets[1].title = "Engineer building developer tools";
-  const C = require("./candidates.cjs");
-  const a = Opt.analyze(r)[0];
-  a.interpretation = {
-    filter: "Here is the full search prompt ".repeat(20) + "AI search",
-  };
-  const note = C.brief(a);
-  assert.match(note, /AI search.*conversion rates/);
-  assert.match(note, /skipped.*developer tools/);
-  assert(note.split(/\s+/).length <= 25);
-  assert(!note.includes("search prompt"));
-  delete row.shortlist;
-  assert(!C.brief(Opt.analyze(r)[0]).includes("skipped"));
-});
-
-test("A list of uncited names backed only by careers pages cannot inform profile edits", () => {
-  const r = comparisonRun();
-  r.queries = ["Find engineers who evaluated AI agents"];
-  r.rows = [
-    {
-      type: "ai",
-      q: r.queries[0],
-      method: "native",
-      status: "Absent",
-      sources: ["https://example.com/careers/jobs/1"],
-      cites: [],
-      text: "1. **Sam Example**, product manager, evaluated AI agents with LLM judging. https://linkedin.com/in/example2",
-    },
-  ];
-  r.inputs[0].text =
-    "Search Engineer\n• Built a catalog.\n• Used weekly A/B testing on search results, improving model accuracy by 12%.";
-  const a = { fixes: [] };
-  Opt.enrich(r, a, {
-    role: "Product Manager",
-    jd: "Evaluate AI agents and LLMs using quality metrics.",
-  });
-  assert.equal(a.insights[0].candidates.recommended.length, 0);
-  assert.match(a.guidance[0].text, /job ads/);
-  assert.match(a.guidance[1].text, /AI agents and LLMs/);
-  assert.match(
-    a.guidance[2].text,
-    /Search Engineer · Bullet 2.*12%.*weekly A\/B testing/,
-  );
-  assert(!JSON.stringify(a.guidance).includes("LLM judging"));
-});
-test("Cited method differences check the whole saved profile, preserve related metrics and include a local source", () => {
-  const r = comparisonRun();
-  const url = "https://example.org/person";
-  r.queries = ["Find engineers who evaluate search quality"];
-  r.rows = [
-    {
-      type: "ai",
-      q: r.queries[0],
-      method: "native",
-      status: "Absent",
-      sources: [url],
-      cites: [url],
-      text:
-        "1. **Sam Example**, engineer, evaluated search quality using LLM judging, IR metrics and A/B testing. " +
-        url,
-    },
-  ];
-  r.inputs[0].text =
-    "Data Scientist\n• Used weekly A/B testing on search results to evaluate recall, improving model accuracy by 15%.";
-  const a = { fixes: [] };
-  Opt.enrich(r, a, { jd: "Evaluate search quality." });
-  assert.equal(a.guidance[0].url, url);
-  assert(!JSON.stringify(a.insights[0].candidates).includes(url));
-  assert.match(
-    a.guidance[1].text,
-    /recall and A\/B testing.*find LLM judging in/,
-  );
-  r.inputs.push({ id: "projects", text: "Built a pipeline for LLM judging." });
-  Opt.enrich(r, a, { jd: "Evaluate search quality." });
-  assert(!a.guidance.some((x) => x.label === "Difference"));
-});
-test("OpenAI receives the recruiter sentence as input, with format instructions separate from recorded tool queries", async (t) => {
-  let body;
-  t.mock.method(globalThis, "fetch", async (url, options) => {
-    body = JSON.parse(options.body);
-    return new Response(
-      JSON.stringify({
-        status: "completed",
-        output: [
-          {
-            type: "web_search_call",
-            status: "completed",
-            action: {
-              type: "search",
-              queries: ["search quality engineers"],
-              sources: [],
-            },
-          },
-          {
-            type: "message",
-            content: [{ text: "No matches", annotations: [] }],
-          },
-        ],
-      }),
-    );
-  });
-  const x = await E.result("ai", qs[0], p, k);
-  assert.equal(body.input, qs[0]);
-  assert.match(body.instructions, /numbered list/);
-  assert.deepEqual(x.calls[0].queries, ["search quality engineers"]);
-  assert.equal(x.q, qs[0]);
-});
-test("Old keyword chains get a distinct version and natural requests are reused once per search", async (t) => {
-  const keyword = [
-    "Product Manager search platform advertising analytics US business metrics design customer data",
-    "Product Manager AI agents platform ads",
-  ];
-  const plan = { version: 4, queries: keyword };
-  const next = [
-    "Find product managers who tested search features and measured the effect on shopping conversion.",
-    "Who built search products for shoppers?",
-  ];
-  const j = {
-      id: "job",
-      company: "Sample",
-      role: "PM",
-      jd: "Search for shopping",
-      runs: [],
-      lock: plan,
-    },
-    s = { profile: p };
-  const B = require("./providers.cjs");
-  let generated = 0;
-  t.mock.method(B, "json", async () => {
-    generated++;
-    return { queries: next };
-  });
-  await assert.rejects(
-    D.lock(k.ai, j, p, 1, async () => ({ queries: keyword })),
-    /quality check/,
-  );
-  t.mock.method(E, "inspect", async (url) => ({ url, unknown: true }));
-  t.mock.method(E, "result", async (type, q) => ({
-    q,
-    type,
-    text: "No matches",
-    status: "Absent",
-    sources: [],
-    cites: [],
-  }));
-  for (let i = 0; i < 2; i++) {
-    const run = await Search8.run(
-      s,
-      j,
-      k,
-      { model: E.model, method: "native" },
-      () => {},
-    );
-    assert.equal(run.version, 5);
-    assert.deepEqual(
-      run.rows.map((x) => x.q),
-      next,
-    );
-  }
-  assert.equal(generated, 1);
-  assert.deepEqual(j.lock.queries, keyword);
-});
-
-const Position = require("./positioning.cjs");
-function sharedFixtures(t) {
-  const s = {
-    profile: p,
-    material: {
-      manual: {
-        experience:
-          "Private baseline built developer tools and evaluation dashboards.",
-      },
-    },
-    jobs: ["First", "Second"].map((id) => ({
-      id,
-      role: "Product Manager",
-      company: id,
-      jd:
-        "Find a product manager building technical search tools and evaluating relevance for " +
-        id +
-        ".",
-      runs: [],
-    })),
-  };
-  const request = {
-    targets: ["Second", "First"],
-    method: "native",
-    model: E.model,
-  };
-  const brief =
-    "Product managers building search tools and evaluating relevance with online experiments.";
-  const queries = [
-    "Product managers who evaluated search quality",
-    "Product managers who evaluated search relevance",
-  ];
-  const noop = () => {};
-  const calls = [];
-  t.mock.method(E, "inspect", async (url) => ({ url, unknown: true }));
-  t.mock.method(
-    require("./providers.cjs"),
-    "json",
-    async (type, key, input) => {
-      assert(!input.includes(p.name) && !input.includes("Private baseline"));
-      calls.push(input);
-      return input.includes("controlled Exa")
-        ? {
-            template: "Product managers who evaluated {skill}",
-            phrases: ["search quality", "search relevance"],
-          }
-        : { brief, notes: "One role emphasizes enterprise customers." };
-    },
-  );
-  t.mock.method(E, "result", async (type, q, prof, keys, m, options) => {
-    calls.push({ type, q, options });
-    return {
-      type,
-      q,
-      sources: p.links,
-      cites: p.links,
-      calls: [{ queries: ["search relevance PM"] }],
-      text: "1. " + p.name + " — Built search tools " + p.links[0],
-      status: "Review",
-      hasSources: true,
-    };
-  });
-  return { s, request, brief, queries, noop, calls };
-}
-test("Shared briefs are reviewed before a blind search and versioned independently of their jobs", async (t) => {
-  const { s, request, brief, noop, calls } = sharedFixtures(t);
-  await assert.rejects(Position.run(s, request, k, noop), /combined brief/);
-  const preview = await Position.prepare(s, request, k, noop);
-  assert.equal(preview.brief, brief);
-  assert(calls[0].includes("First") && calls[0].includes("Second"));
-  const approved = {
-    ...request,
-    brief: brief + " Experience with online testing preferred.",
-    selection: preview.key,
-  };
-  const ids = await Position.run(s, approved, k, noop);
-  const g = s.groups[0],
-    r = g.runs[0];
-  assert.equal(ids[0], g.id);
-  assert(s.jobs.every((j) => !j.runs.length));
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].q, approved.brief);
-  assert.equal(calls[1].options.maxCalls, 4);
-  assert(!calls[1].options.instructions.includes("FILTER:"));
-  assert.equal(r.rows[0].status, "Found");
-  assert.equal(r.rows[0].rawAnswer, r.rows[0].text);
-  assert.equal(Position.order(r.rows[0])[0].position, 1);
-  assert.equal((await Position.prepare(s, request, k, noop)).reused, true);
-  await Position.run(s, approved, k, noop);
-  assert.equal(r.evalVersion, g.runs[1].evalVersion);
-  await Position.run(s, { ...approved, brief }, k, noop);
-  assert.equal(s.groups.length, 2);
-  assert.notEqual(s.groups[0].runs[0].evalVersion, r.evalVersion);
-  await assert.rejects(
-    Position.run(s, { ...approved, brief: brief + p.name }, k, noop),
-    /name/,
-  );
-  s.jobs[0].jd += " Revised";
-  await assert.rejects(Position.run(s, approved, k, noop), /combined brief/);
-  D.purge(s, true);
-  assert(!r.rows[0].rawAnswer);
-});
-test("Single and separate searches delegate the original jobs without preparing new terms", async (t) => {
-  const { s, request, noop, calls } = sharedFixtures(t);
-  await Position.run(s, { ...request, targets: ["First"] }, k, noop);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].q, s.jobs[0].jd);
-  await Position.run(s, { ...request, scope: "separate" }, k, noop);
-  assert.deepEqual(
-    calls.slice(1).map((x) => x.q),
-    s.jobs.map((j) => j.jd),
-  );
-  assert(!s.groups);
-});
-test("Two controlled Exa lookups and a separate name search never count as recommendations", async (t) => {
-  const { s, request, queries, noop, calls } = sharedFixtures(t);
-  const lookups = [];
-  t.mock.method(E, "exa", async (key, q, detailed, scope) => {
-    lookups.push([q, scope]);
-    return q === queries[1] ? [] : [{ title: "Profile", url: p.links[0] }];
-  });
-  const a = { ...request, targets: ["First"], method: "exa" };
-  await Position.run(s, a, k, noop);
-  const r = s.jobs[0].runs[0];
-  assert.deepEqual(
-    lookups.map((x) => x[0]),
-    [...queries, p.name],
-  );
-  assert.equal(lookups[2][1], "web");
-  assert.equal(r.rows[0].rank, 1);
-  assert.equal(r.rows[0].identity.results[0].known, true);
-  assert(r.rows.every((x) => x.status !== "Found"));
-  assert(
-    s.evaluations[0].runs[0].log.every(
-      (x) =>
-        x.recommended === null &&
-        x.cited === null &&
-        x.failure !== "Retrieved but not cited",
-    ),
-  );
-  assert.equal(Opt.analyze(r)[0].attempts[0].outcome, "Found only");
-  assert.match(Position.diagnosticNotes(r)[0].text, /at #1/);
-  await Position.run(s, a, k, noop);
-  assert.equal(calls.length, 1);
-  assert.equal(s.jobs[0].runs.at(-1).evalVersion, r.evalVersion);
-  D.purge(s, true);
-  assert(!r.rows[0].identity);
-});
-test("Native provider actions record the returned queries and pages, preserving multiple searches", async (t) => {
-  const seen = [];
-  t.mock.method(globalThis, "fetch", async (url, o) => {
-    const body = JSON.parse(o.body);
-    seen.push(body);
-    const site = "https://example.com/test";
-    const output = ["query1", "query2"].map((query) => ({
-      type: "web_search_call",
-      status: "completed",
-      action: { type: "search", query, sources: [{ url: site }] },
-    }));
-    const content = ["query1", "query2"].flatMap((query, i) => [
-      {
-        type: "server_tool_use",
-        name: "web_search",
-        input: { query },
-        id: "c" + i,
-      },
-      {
-        type: "web_search_tool_result",
-        tool_use_id: "c" + i,
-        content: [{ title: "Results", url: site }],
-      },
-    ]);
-    return Response.json({
-      status: "completed",
-      stop_reason: "end_turn",
-      output: [
-        ...output,
-        { type: "message", content: [{ text: "No matches" }] },
-      ],
-      content: [...content, { type: "text", text: "No matches" }],
+  await new Promise((r) => child.stdout.once("data", r));
+  const send = async (body, origin = base) => {
+    const r = await fetch(base + "/api", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify(body),
     });
+    return { status: r.status, body: await r.json() };
+  };
+  assert.equal((await send({ op: "erase" }, "https://evil.example")).status, 403);
+  assert.equal((await send({ op: "constructor" })).status, 400);
+  const form = {
+    op: "save",
+    name: "Morgan",
+    website: "https://127.0.0.1/",
+    jd: "x".repeat(80),
+  };
+  assert.match((await send(form)).body.error, /OpenAI key/);
+  const saved = await send({
+    op: "settings",
+    model: "gpt-6-luna",
+    openai: "sk-very-secret",
+    limit: "0",
   });
-  for (const type of ["ai", "claude"]) {
-    const r = await E.result(
-      type,
-      "Original posting",
-      p,
-      { ...k, claude: "mock" },
-      undefined,
-      { instructions: "Find people", maxCalls: 4 },
-    );
-    assert.equal(r.calls.length, 2);
-    assert.deepEqual(r.calls[0].urls, ["https://example.com/test"]);
-    assert(!JSON.stringify(seen.at(-1)).includes(p.name));
-  }
-  assert.equal(seen[0].max_tool_calls, 4);
-  assert.equal(seen[1].tools[0].max_uses, 4);
-});
-
-test("Native response preserves inline source annotations without changing the provider answer", async (t) => {
-  const input = "1. Morgan Example — Built a product search benchmark.";
-  t.mock.method(globalThis, "fetch", async () =>
-    Response.json({
-      status: "completed",
-      output: [
-        {
-          type: "web_search_call",
-          status: "completed",
-          action: {
-            type: "search",
-            query: "product search engineer",
-            sources: [{ url: p.links[0] }],
-          },
-        },
-        {
-          type: "message",
-          content: [
-            {
-              text: input,
-              annotations: [
-                {
-                  url: p.links[0],
-                  start_index: input.length - 1,
-                  end_index: input.length,
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    }),
+  assert.equal(saved.body.keys.openai, true);
+  assert(!JSON.stringify(saved.body).includes("very-secret"));
+  assert.match((await send(form)).body.error, /monthly limit/);
+  await send({ op: "settings", model: "gpt-6-luna", limit: "5" });
+  assert.match(
+    (await send({ ...form, jd: "We want someone just like Morgan to lead our search product team." })).body.error,
+    /contains your name/,
   );
-  const row = await E.result(
-    "ai",
-    "Source people for product search",
-    p,
-    k,
-    E.model,
-    { maxCalls: 4, instructions: "Search" },
-  );
-  assert.equal(row.text, input);
-  assert.equal(
-    Position.order({ ...row, text: row.linkedText })[0].url,
-    p.links[0],
-  );
-  assert.deepEqual(
-    Position.order({ text: "1. Test User https://example.org", cites: [] }),
-    [],
-  );
+  assert.equal((await send({ op: "erase" })).body.keys.openai, false);
 });
