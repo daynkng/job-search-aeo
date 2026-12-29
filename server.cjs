@@ -4,7 +4,8 @@ const http = require("node:http"),
   { DatabaseSync } = require("node:sqlite");
 const Pages = require("./pages.cjs"),
   P = require("./providers.cjs"),
-  A = require("./analysis.cjs");
+  A = require("./analysis.cjs"),
+  Plans = require("./plans.cjs");
 const { check, clean } = Pages;
 process.umask(0o077);
 
@@ -35,6 +36,7 @@ const fresh = () => ({
   pages: [],
   job: null,
   runs: [],
+  quick: [], // Exa people searches, kept apart from full searches
   model: P.models[0].id,
   adviceModel: "", // empty means the search model
   limit: 10,
@@ -47,6 +49,7 @@ let s = get(3) || {
     ? { profile: { name: previous.name, links: previous.links || [] } }
     : {}),
 };
+s.quick ||= [];
 // Also moves saved Grok users to a model that is still offered.
 if (!P.typeOf(s.model)) s.model = P.models[0].id;
 if (!P.typeOf(s.adviceModel)) s.adviceModel = "";
@@ -63,14 +66,19 @@ function loadKeys() {
 let keys = loadKeys(),
   busy = false;
 const save = () => put(3, s);
+let plans = {}; // whether each subscription's tool is ready
+const checkedPlans = Plans.statuses().then((x) => (plans = x));
 
 // Rough allowances in dollars, deliberately on the high side.
-const cost = { text: 0.1, search: 0.35, exa: 0.1 };
-const searchCost = () => 2 * cost.search + (keys.exa ? cost.exa : 0);
-const adviceCost = 3 * cost.text;
+// A subscription run costs nothing here. It counts toward the plan's own limits.
+const cost = { text: 0.1, search: 0.35, exa: 0.2 };
+// The AI search with everything that follows it, and Exa on top.
+const aiCost = () => onKey(s.model, cost.search) + adviceCost() + (presenceDue() ? presenceCost() : 0);
+const onKey = (model, amount) => (P.onPlan(model) ? 0 : amount);
+const adviceCost = () => onKey(writer(), 3 * cost.text);
 // Looking the user up by name and comparing their facts.
 const presenceCost = () =>
-  cost.text + (A.onlyFirst(s.profile.name) ? 0 : cost.search);
+  onKey(writer(), cost.text) + (A.onlyFirst(s.profile.name) ? 0 : onKey(s.model, cost.search));
 const week = 7 * 86400000;
 const presenceDue = () =>
   !s.presence ||
@@ -109,6 +117,23 @@ async function checkPresence() {
     failed: !!(same.factsError || found.ai?.error || found.searches.some((x) => x.error)),
   };
 }
+// The latest result for the current job supplies the phrases to search for.
+async function quickCheck(run, given) {
+  const { title, company, level, jd } = s.job;
+  return {
+    ...(await A.quickCheck({
+      key: keys.exa,
+      given,
+      job: { title: title || "", company, level, jd },
+      looked: run && (run.looked || A.lookedFor(run, s.pages, s.profile)),
+      pages: s.pages,
+      profile: s.profile,
+      field: s.presence?.field,
+    })),
+    ...(given ? { run: run.id } : {}),
+  };
+}
+const keep = (quick) => (s.quick = [...s.quick, quick].slice(-30));
 function reserve(amount) {
   const month = new Date().toISOString().slice(0, 7);
   const used = s.spend?.month === month ? s.spend.amount : 0;
@@ -123,8 +148,12 @@ function reserve(amount) {
 }
 const ask = (input) => P.json(writer(), keys, input);
 const needKey = () => {
-  for (const type of [P.typeOf(s.model), P.typeOf(writer())])
-    check(keys[type], "Add your " + P.names[type] + " key in Settings.");
+  // A plan is checked again by plans.cjs just before each run.
+  for (const model of [s.model, writer()])
+    check(
+      P.onPlan(model) || keys[P.typeOf(model)],
+      "Add your " + P.names[P.typeOf(model)] + " key in Settings, or choose a subscription.",
+    );
 };
 
 async function readPages() {
@@ -161,6 +190,29 @@ const stale = () =>
 function view() {
   const found = A.presenceView(s.presence, s.profile, s.pages);
   const runs = s.runs.map(A.normalize);
+  const checks = [
+    ...s.quick,
+    ...runs
+      .filter((r) => !s.quick.some((q) => q.run === r.id))
+      .map((r) => A.asCheck(r, s.profile))
+      .filter(Boolean),
+  ];
+  const exaWith = (q, named = []) => {
+    const exa = A.exaFor({ ...q, checks });
+    if (!exa) return null;
+    // Checks saved before the people were kept hold only headlines.
+    // The list then comes from the latest check that kept it.
+    const { headlines, people: kept, ...rest } = exa;
+    const other = kept ? null : checks.filter((c) => c.jd === exa.jd && c.people?.length).sort((a, b) => (a.time < b.time ? -1 : 1)).at(-1);
+    const people = kept || other?.people || [];
+    return {
+      ...rest,
+      peopleFrom: other?.time,
+      words: A.headlineWords(headlines || people.map((r) => r.headline), s.pages),
+      people: A.exaPeople(people, named, s.profile, (q.run || s.job)?.company),
+    };
+  };
+  const latest = s.job && exaWith({ jd: s.job.jd, newest: true });
   return {
     profile: s.profile,
     pasted: s.pasted,
@@ -179,7 +231,11 @@ function view() {
     checks: A.allChecks(s.pages, s.profile, found),
     runs: runs.map((run, i) => {
       const before = runs.slice(0, i).findLast((r) => A.comparable(r, run));
-      const look = A.overview(run, s.profile);
+      const newest = runs.findLast((r) => !r.legacy && r.jd === run.jd) === run;
+      const everyone = A.everyone(run, s.profile);
+      const exa = exaWith({ run, newest }, everyone);
+      const look = A.overview(run, s.profile, run.legacy ? null : A.exaFinds(exa));
+      const other = A.otherModel(run, runs);
       const { rows, refs, named, role, people, rules, ...rest } = run;
       return {
         ...rest,
@@ -192,28 +248,42 @@ function view() {
           journey: A.journey(run.searches[n]).steps,
         })),
         overview: { ...look, stages: undefined },
-        everyone: A.everyone(run, s.profile),
+        exa,
+        other: other && {
+          model: other.model,
+          time: other.time,
+          best: A.overview(other, s.profile).best || "failed",
+        },
+        everyone,
         looked: run.looked || { ...A.lookedFor(run, s.pages, s.profile), later: true },
         places: A.places(run, s.profile),
-        exaResults: people?.results || [],
         previous: before && {
           time: before.time,
           stages: before.searches.map((x) => A.stage(x, s.profile)),
-          rank: A.exaRank(before.people, s.profile)?.rank ?? null,
         },
       };
     }),
+    exa: latest,
+    recheck: A.exaState({
+      pages: s.pages,
+      edits: s.runs.filter((r) => r.jd === s.job?.jd).flatMap((r) => r.advice?.edits || []),
+      last: s.quick.findLast((q) => q.jd === s.job?.jd),
+    }),
+    quickCost: cost.exa,
     model: s.model,
     adviceModel: s.adviceModel,
     models: P.models,
     providers: P.names,
+    plans: Object.fromEntries(
+      Object.entries(Plans.tools).map(([type, { command, ...t }]) => [type, { ...t, state: plans[type] }]),
+    ),
     keys: Object.fromEntries(Object.entries(keys).map(([k, v]) => [k, !!v])),
     limit: s.limit,
     spent:
       s.spend?.month === new Date().toISOString().slice(0, 7)
         ? s.spend.amount
         : 0,
-    cost: searchCost() + adviceCost + (presenceDue() ? presenceCost() : 0),
+    aiCost: aiCost(),
   };
 }
 
@@ -254,7 +324,7 @@ const actions = {
     await refresh();
     save();
     if (s.job?.jd !== jd) {
-      reserve(cost.text);
+      reserve(onKey(writer(), cost.text));
       s.job = { jd, ...(await A.describeJob(ask, jd)) };
     } else if (clean(a.title))
       s.job = {
@@ -264,11 +334,18 @@ const actions = {
         level: clean(a.level).slice(0, 120) || "Not stated",
       };
   },
-  async search() {
+  // `only` is "ai" when Exa already has a result for this job.
+  async search(a) {
     check(s.job, "Add a job description first.");
     needKey();
     A.prompts(s.job).forEach((p) => A.blind(p.prompt, s.profile));
-    reserve(searchCost());
+    const jd = s.job.jd;
+    const last = A.normalize(s.runs.findLast((r) => r.version === 2 && r.jd === jd && r.people?.results) || { version: 2, searches: [] });
+    const known =
+      a.only === "ai"
+        ? s.quick.findLast((q) => q.jd === jd && q.people?.length)?.people || last.people?.results || []
+        : undefined;
+    reserve(onKey(s.model, cost.search) + (keys.exa && !known ? cost.exa : 0));
     // Jobs saved by earlier versions lack some of these details.
     if (!s.job.title || !s.job.level)
       s.job = {
@@ -278,12 +355,29 @@ const actions = {
       };
     // The job searches never see the name, so the lookup runs on its own.
     const [run] = await Promise.all([
-      A.search({ model: s.model, keys, job: s.job, profile: s.profile }),
+      A.search({ model: s.model, keys, job: s.job, profile: s.profile, people: known }),
       refresh().then(checkPresence).finally(save),
     ]);
     // Kept with the result, because the pages can change later.
     run.looked = A.lookedFor(run, s.pages, s.profile);
     s.runs = [...s.runs, run].slice(-50);
+    if (run.people) {
+      save();
+      keep(await quickCheck(run, run.people));
+    }
+  },
+  async quick() {
+    check(s.job, "Add a job description first.");
+    check(keys.exa, "Add your Exa key in Settings.");
+    A.blind(s.job.jd, s.profile);
+    reserve(cost.exa);
+    if (stale()) await actions.refresh();
+    const quick = await quickCheck(
+      s.runs.filter((r) => r.version === 2 && r.jd === s.job.jd).map(A.normalize).at(-1),
+    );
+    const failed = quick.rows.filter((r) => r.error);
+    check(failed.length < quick.rows.length, failed[0]?.error);
+    keep(quick);
   },
   // Runs when the app opens with old pages. A page that can't be reached right
   // now keeps the text saved earlier.
@@ -313,8 +407,8 @@ const actions = {
     const run = s.runs.find((r) => r.id === a.run);
     check(run?.version === 2, "Run a new search to get suggestions.");
     needKey();
-    reserve(adviceCost);
-    const given = { run, pages: s.pages, profile: s.profile };
+    reserve(adviceCost());
+    const given = { run: A.normalize(run), pages: s.pages, profile: s.profile };
     if (!run.fit) {
       run.fit = await A.fitCheck(ask, given);
       save();
@@ -330,6 +424,10 @@ const actions = {
       ?.advice?.edits.find((e) => e.id === a.edit);
     check(edit, "Suggestion not found.");
     edit.done = a.done ? new Date().toISOString() : null;
+  },
+  // The user may have just installed or signed in to a tool.
+  async plans() {
+    plans = await Plans.statuses();
   },
   settings(a) {
     check(P.typeOf(a.model), "Choose a model.");
@@ -393,6 +491,7 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
   if (req.url !== "/api") return reply(404, {});
+  await checkedPlans;
   if (req.method === "GET") return reply(200, view());
   if (
     req.method !== "POST" ||

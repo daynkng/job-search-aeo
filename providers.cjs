@@ -1,12 +1,18 @@
 // Search and text requests. Each search returns the same shape for any model.
 const { check, redact, owns, clean } = require("./pages.cjs");
+const Plans = require("./plans.cjs");
 
-const models = [
+const byKey = [
   { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", type: "openai" },
   { id: "gpt-6-luna", label: "GPT-6 Luna (cheapest)", type: "openai" },
   { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", type: "claude" },
   { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", type: "claude" },
   { id: "claude-opus-5-6", label: "Claude Opus 5.6", type: "claude" },
+];
+// The same models, run on a subscription through the provider's own tool.
+const models = [
+  ...byKey,
+  ...byKey.map((m) => ({ ...m, id: "plan:" + m.id, label: m.label.replace(/ \(.*/, ""), plan: true })),
 ];
 const names = { openai: "OpenAI", claude: "Anthropic", exa: "Exa" };
 const urls = {
@@ -177,6 +183,10 @@ async function claude(key, body) {
 }
 
 const typeOf = (model) => models.find((m) => m.id === model)?.type;
+const onPlan = (model) => !!models.find((m) => m.id === model)?.plan;
+const bare = (model) => model.replace(/^plan:/, "");
+const linksIn = (text) =>
+  unique((text.match(/https?:\/\/[^\s<>"'\])}]+/g) || []).map((u) => u.replace(/[.,;:!?]+$/, "")));
 
 async function openai(key, body) {
   const ask = (reasoning) =>
@@ -190,7 +200,25 @@ async function openai(key, body) {
   }
 }
 
+async function searchOnPlan(model, system, input) {
+  const type = typeOf(model),
+    { tool } = Plans.tools[type];
+  const { text, steps, partial } = await Plans.request(type, { model: bare(model), web: true, system, input });
+  check(text, tool + " returned an empty answer.");
+  check(steps.some((s) => s.type === "search" && s.ok), tool + " answered without searching the web.");
+  return {
+    text,
+    linked: text,
+    cites: linksIn(text),
+    steps: steps.map((s) => (s.type === "open" && s.text ? { ...s, text: words(s.text) } : s)),
+    searched: true,
+    found: joined(steps),
+    // Set when the tool doesn't say which pages its searches found.
+    ...(partial ? { partial: true } : {}),
+  };
+}
 async function search(model, keys, instructions, prompt) {
+  if (onPlan(model)) return searchOnPlan(model, instructions, prompt);
   const type = typeOf(model),
     key = keys[type];
   const answer =
@@ -235,8 +263,14 @@ async function search(model, keys, instructions, prompt) {
 async function json(model, keys, input) {
   const type = typeOf(model),
     key = keys[type];
-  const { text } =
-    type === "claude"
+  const { text } = onPlan(model)
+    ? await Plans.request(type, {
+        model: bare(model),
+        web: false,
+        system: "Follow the request exactly. Reply with only the JSON it asks for.",
+        input,
+      })
+    : type === "claude"
       ? parseClaude(
           await claude(key, {
             model,
@@ -272,12 +306,12 @@ const headline = (text) =>
       .split("\n")
       .filter((l) => l.trim() && !l.startsWith("#"))[0],
   ).slice(0, 160);
-async function people(key, query) {
+async function people(key, query, count = 100) {
   const results = await exa(key, "search", {
     query,
     category: "people",
     type: "auto",
-    numResults: 50,
+    numResults: count,
     contents: { text: { maxCharacters: 800 } },
   });
   return results.map((r) => ({
@@ -325,9 +359,12 @@ module.exports = {
   models,
   names,
   typeOf,
+  onPlan,
+  linksIn,
   search,
   json,
   people,
+  headline,
   contents,
   profile,
   byName,

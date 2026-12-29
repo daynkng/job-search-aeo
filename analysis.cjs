@@ -59,12 +59,8 @@ A numbered list of up to ten people, strongest first. For each: name, one senten
 A numbered list of up to ten people you came across but did not recommend. For each: name, a direct link, and one sentence on why.
 
 Never guess names or links. If no one is supported by a source, say so under Recommended.`;
-const prompts = ({ jd, title, company }) => [
+const prompts = ({ jd }) => [
   { kind: "full", prompt: "Find candidates for this job.\n\n" + jd },
-  {
-    kind: "broad",
-    prompt: `Who would be a good candidate for the ${title} role${company ? " at " + company : ""}?`,
-  },
 ];
 
 // The job text without the employer's name, which would otherwise mostly
@@ -79,13 +75,200 @@ function exaQuery({ jd, company, level }) {
   );
 }
 
-async function search({ model, keys, job, profile }) {
+
+/* Exa's people search on its own */
+// Phrases of two or three words, each counted once per text. A text can be a
+// list of parts, and no phrase runs from one part into the next.
+function phrases(texts) {
+  const found = new Map();
+  for (const text of texts) {
+    const seen = new Set();
+    for (const list of [text].flat().map((part) => plain(part).split(" ")))
+      for (const n of [2, 3])
+        for (let i = 0; i + n <= list.length; i++) {
+          const x = list.slice(i, i + n);
+          if (!x.some((w) => filler.has(w) || w.length < 2)) seen.add(x.join(" "));
+        }
+    seen.forEach((x) => found.set(x, (found.get(x) || 0) + 1));
+  }
+  // A part of a longer phrase that always appears with it adds nothing.
+  return [...found]
+    .filter(([k, n]) => n > 1 && ![...found].some(([o, m]) => o !== k && names(o, k) && m === n))
+    .sort((a, b) => b[1] - a[1]);
+}
+// "Search Engineer | Lead @ Acme" says what the user does and where. Only the
+// first is a field, and the second could give them away.
+const ownHeadline = (pages) =>
+  P.headline(pages.find((p) => p.platform === "LinkedIn" && p.text)?.text);
+const ownField = (pages) =>
+  ownHeadline(pages)
+    .split(/\s*[|•·;,]\s*/)
+    .filter((x) => x && !/@|\bat\b/i.test(x))
+    .slice(0, 3)
+    .join(", ");
+// What Exa is asked. None of it can name the user.
+function quickQueries({ job, looked, pages, profile, field }) {
+  const hide = (text) => exaQuery({ jd: text, company: job.company || "", level: "" });
+  blind(job.jd, profile);
+  const words = looked?.words?.length
+    ? looked.words.map((w) => w.phrase)
+    : [job.title, ...phrases(hide(job.jd).split(/[.\n;:]/)).map(([x]) => x)];
+  const safe = (text) => {
+    try {
+      blind(text, profile);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const list = [
+    { kind: "jd", query: exaQuery({ ...job, company: job.company || "" }) },
+    { kind: "title", query: clean(job.title) },
+  ];
+  // The most used phrase with each of the next ones, until two are new.
+  // Each has to say something the title doesn't.
+  const same = (x) => unique(plain(x).split(" ")).sort().join(" ");
+  const inTitle = plain(job.title).split(" ");
+  const used = new Set();
+  const usable = words.filter((w) => w && safe(w) && !(job.company && names(w, job.company)));
+  for (const w of usable.slice(1)) {
+    const query = names(usable[0], w) ? usable[0] : clean(usable[0] + " " + w);
+    if (used.size > 1) break;
+    if (used.has(same(query)) || plain(query).split(" ").every((x) => inTitle.includes(x))) continue;
+    used.add(same(query));
+    list.push({ kind: "phrase", query });
+  }
+  list.push({ kind: "field", query: clean(field) || ownField(pages) });
+  return list.filter((q) => q.query && safe(q.query));
+}
+// `given` is the full description's result when a search has already fetched it.
+async function quickCheck({ key, given, ...about }) {
+  const queries = quickQueries(about);
+  const results = await Promise.all(
+    queries.map((q) =>
+      q.kind === "jd" && given
+        ? given
+        : P.people(key, q.query, q.kind === "jd" ? 100 : 25).then(
+            (results) => ({ results }),
+            (e) => ({ error: e.message }),
+          ),
+    ),
+  );
+  const jd = results[queries.findIndex((q) => q.kind === "jd")];
+  return {
+    id: crypto.randomUUID(),
+    time: new Date().toISOString(),
+    jd: about.job.jd,
+    // Which copy of LinkedIn this tested.
+    copy: linkedInCopy(about.pages)?.date || null,
+    people: (jd.results || []).slice(0, 50),
+    rows: queries.map((q, i) => ({ ...q, ...exaRank(results[i], about.profile) })),
+  };
+}
+// Full searches saved before quick checks existed still hold one position.
+const asCheck = (run, profile) =>
+  run.people && {
+    id: run.id,
+    run: run.id,
+    time: run.time,
+    jd: run.jd,
+    copy: null,
+    people: (run.people.results || []).slice(0, 50),
+    rows: [{ kind: "jd", query: run.legacy ? "" : exaQuery(run), ...exaRank(run.people, profile) }],
+  };
+// The check to show with a run, and where each search stood the time before.
+// Only the same words over the same number of people can be compared.
+function exaFor({ run, jd, checks, newest }) {
+  const list = checks.filter((c) => c.jd === (run ? run.jd : jd)).sort((a, b) => (a.time < b.time ? -1 : 1));
+  const at = newest ? list.at(-1) : list.findLast((c) => c.run === run.id) || list.findLast((c) => c.time <= run.time);
+  if (!at) return null;
+  const earlier = list.slice(0, list.indexOf(at));
+  return {
+    ...at,
+    rows: at.rows.map((r) => {
+      const was =
+        !r.error &&
+        r.query &&
+        earlier
+          .flatMap((c) => c.rows.map((x) => ({ ...x, time: c.time })))
+          .findLast((x) => !x.error && x.query === r.query && x.total === r.total);
+      return was ? { ...r, before: { rank: was.rank, time: was.time } } : r;
+    }),
+  };
+}
+// Exa's ranked profiles, marked with anyone the AI search also named.
+const exaPeople = (people, named, profile, company) =>
+  people
+    .filter((r) => r.url)
+    .map((r) => {
+      const name = clean(r.title.split(/\s[|·–-]\s/)[0]);
+      return {
+        name,
+        url: r.url,
+        headline: r.headline,
+        you: profile.links.some((l) => owns(l, r.url)),
+        insider: !!company && names(r.headline, company),
+        ai: named.some((p) => plain(p.name) === plain(name) && p.where.some((w) => w.search !== "exa")),
+      };
+    });
+// Whether Exa finds the user for this job. Their own field doesn't count.
+function exaFinds(exa) {
+  const rows = (exa?.rows || []).filter((r) => r.kind !== "field" && !r.error);
+  return rows.length ? rows.some((r) => r.rank) : null;
+}
+const linkedInCopy = (pages) => {
+  const p = pages.find((x) => x.platform === "LinkedIn" && (x.copy || x.via === "Exa"));
+  return p && (p.pasted ? p.copy : p);
+};
+// Exa can only show an edit once its stored copy has it.
+function exaState({ pages, edits, last }) {
+  const copy = linkedInCopy(pages);
+  if (!copy?.text) return null;
+  const done = edits.filter((e) => e.platform === "LinkedIn" && e.done && e.after);
+  const date = copy.date || null;
+  if (!done.length) return { state: "none", date };
+  const waiting = done.filter((e) => !(" " + plain(copy.text) + " ").includes(" " + plain(e.after) + " "));
+  if (waiting.length) {
+    const where = unique(waiting.map((e) => e.location));
+    // Taken after the edit was marked done, so it should have been there.
+    const missed = date && waiting.every((e) => date > e.done);
+    return { state: missed ? "missed" : "wait", date, where };
+  }
+  return { state: last?.copy && last.copy === date ? "checked" : "ready", date };
+}
+// Words in the headlines of people Exa ranked for this job. Employers are
+// left out, since "at Google" isn't something to add.
+function headlineWords(headlines, pages) {
+  const mine = ownHeadline(pages);
+  const role = headlines.map((h) => clean(h.replace(/(?:@|\bat\b)[^|•·,;]*/gi, " | ")));
+  const single = new Map();
+  for (const h of role)
+    for (const w of unique(plain(h).split(" ")))
+      if (w.length > 1 && w !== "ex" && !filler.has(w) && !/^\d+$/.test(w)) single.set(w, (single.get(w) || 0) + 1);
+  const pairs = phrases(role.map((h) => h.split(/[|•·,;]/)));
+  const enough = Math.max(3, Math.ceil(headlines.length / 12));
+  const long = pairs.filter(([, n]) => n >= enough);
+  const words = [
+    ...long,
+    // A word mostly seen inside a listed phrase isn't repeated.
+    ...[...single].filter(([w, n]) => n >= enough && !long.some(([p, m]) => names(p, w) && m >= n * 0.6)),
+  ].sort((a, b) => b[1] - a[1]);
+  return {
+    of: headlines.length,
+    mine,
+    words: words.slice(0, 8).map(([word, times]) => ({ word, times, yours: mine ? names(mine, word) : null })),
+  };
+}
+
+// `people` is an earlier Exa result for this job. With it, only the AI search
+// runs, and the result just supplies people to compare with.
+async function search({ model, keys, job, profile, people: known }) {
   const attempt = (p) => p.catch((e) => ({ error: e.message }));
   const asks = prompts(job),
     rules = instructions(job.level);
   asks.forEach((a) => blind(a.prompt, profile));
   const [people, ...answers] = await Promise.all([
-    keys.exa
+    keys.exa && !known
       ? attempt(P.people(keys.exa, exaQuery(job)).then((results) => ({ results })))
       : null,
     ...asks.map((a) => attempt(P.search(model, keys, rules, a.prompt))),
@@ -104,7 +287,7 @@ async function search({ model, keys, job, profile }) {
     searches: answers.map((a, i) => ({ ...asks[i], ...a })),
     people,
   };
-  run.refs = await references(run, profile, keys);
+  run.refs = await references(known ? { ...run, people: { results: known } } : run, profile, keys);
   return run;
 }
 
@@ -177,7 +360,12 @@ function describe(entry) {
 
 // Results saved by the three-query version, seen through the same lens.
 function normalize(run) {
-  if (run.version === 2) return run;
+  // Runs once asked a second, broad question. Only the full description is shown.
+  if (run.version === 2) {
+    if (!run.searches.some((s) => s.kind === "broad")) return run;
+    const { looked, ...rest } = run;
+    return { ...rest, searches: run.searches.filter((s) => s.kind !== "broad") };
+  }
   return {
     ...run,
     legacy: true,
@@ -308,19 +496,8 @@ function lookedFor(run, pages, profile) {
   let quoted = true;
   if (!words.size) {
     quoted = false;
-    for (const q of exploring) {
-      const list = plain(q.replace(/\bsite:\S+/g, " ")).split(" ");
-      const found = new Set();
-      for (const n of [2, 3])
-        for (let i = 0; i + n <= list.length; i++) {
-          const x = list.slice(i, i + n);
-          if (!x.some((w) => filler.has(w) || w.length < 2)) found.add(x.join(" "));
-        }
-      found.forEach((x) => count(words, x));
-    }
-    for (const [k, v] of words)
-      if (v.times < 2 || [...words].some(([o, w]) => o !== k && o.length > k.length && names(o, k) && w.times === v.times))
-        words.delete(k);
+    for (const [x, times] of phrases(exploring.map((q) => q.replace(/\bsite:\S+/g, " "))))
+      words.set(x, { times });
   }
   const has = (p, x) =>
     [x, x + "s", x.replace(/s$/, "")].some((y) => names([p.title, p.description, p.text].join(" "), y));
@@ -438,16 +615,11 @@ async function references(run, profile, keys) {
   const all = everyone(run, profile).filter(
     (p) => !p.you && !names(p.name, profile.name) && p.links.length,
   );
-  const rank = (kind) =>
-    peersFirst(
-      all.filter((p) => p.where.some((w) => w.search === kind && w.stage === "recommended")),
-    ).slice(0, 3);
-  const [full, broad] = ["full", "broad"].map(rank);
-  const mixed = full.flatMap((p, i) => [p, broad[i]]).concat(broad);
+  const picked = peersFirst(all.filter((p) => p.where.some((w) => w.stage === "recommended")));
   const exa = peersFirst(
     all.filter((p) => !p.insider && p.where.every((w) => w.search === "exa")),
   );
-  const chosen = unique([...unique(mixed).slice(0, 3), ...exa.slice(0, 2), ...unique(mixed), ...exa]).slice(0, 5);
+  const chosen = unique([...picked.slice(0, 3), ...exa.slice(0, 2), ...picked, ...exa]).slice(0, 5);
   const pages = keys.exa
     ? await P.contents(
         keys.exa,
@@ -734,6 +906,7 @@ function presenceView(p, profile, pages) {
     exaError: p.searches.find((s) => s.error)?.error || "",
     answer: ai?.text || "",
     checked: { exa: !!good.length, ai: !!ai },
+    partial: !!ai?.partial,
     rows: profile.links.map((link) => {
       const read = pages.filter((x) => x.link === link);
       const ranks = good.map((s) => s.results.findIndex((r) => owns(link, r.url)) + 1);
@@ -1114,7 +1287,32 @@ function allChecks(pages, profile, found) {
 }
 
 /* The finding */
-function overview(run, profile) {
+// What each kind of search says about where to start.
+const starts = {
+  neither: {
+    start: "linkedin",
+    suggests: "Your profile may not describe this kind of job in the words these searches use. Start with your LinkedIn wording.",
+  },
+  exaOnly: {
+    start: "pages",
+    suggests: "Your profile matches the job, but AI search doesn’t reach it. Work on your public pages: your site, articles and talks.",
+  },
+  aiOnly: {
+    start: "linkedin",
+    suggests: "Your public pages are working. Bring your LinkedIn wording in line with them so Exa finds you too.",
+  },
+  both: {
+    start: "evidence",
+    suggests: "You’re visible in both. Strengthen the evidence behind the reason the AI gave.",
+  },
+  unread: {
+    start: "evidence",
+    suggests: "Exa finds you and your pages reach AI search, but it didn’t weigh you up as a candidate. Make your evidence for this job clearer.",
+  },
+  picked: { start: "keep", suggests: "Both find you and AI search recommends you. Keep your pages consistent and check again after big changes." },
+};
+// `found` is whether Exa's people search finds the user, or null if unknown.
+function overview(run, profile, found = null) {
   const stages = run.searches.map((s) => stage(s, profile));
   const known = stages.filter((s) => s.stage !== "failed");
   const best = known
@@ -1123,7 +1321,9 @@ function overview(run, profile) {
   const hits = known.filter((s) => s.stage === "recommended").length;
   const headline = {
     recommended:
-      hits === known.length
+      known.length === 1
+        ? "AI search recommended you."
+        : hits === known.length
         ? "AI search recommended you every time."
         : `AI search recommended you in ${hits} of ${known.length} searches.`,
     left: "AI search considered you, then left you out.",
@@ -1147,8 +1347,29 @@ function overview(run, profile) {
         ? "Your pages make a good case once they’re read in full."
         : "The evidence on your pages is what holds you back.";
   }
-  return { headline, detail, best, stages, exa: exaRank(run.people, profile) };
+  let combined = {};
+  if (best && found !== null) {
+    const seen = !["absent", "unclear"].includes(best);
+    combined =
+      starts[
+        !seen ? (found ? "exaOnly" : "neither") : !found ? "aiOnly" : best === "recommended" ? "picked" : best === "left" ? "both" : "unread"
+      ];
+  }
+  const joint =
+    best === "absent" && found !== null
+      ? found
+        ? "Exa finds you, but AI search doesn’t."
+        : "Neither AI search nor Exa found you."
+      : headline;
+  return { headline: joint, detail, best, stages, start: "", suggests: "", ...combined };
 }
+// The latest search of the same job with another provider's model.
+const otherModel = (run, runs) =>
+  run.version === 2
+    ? runs.findLast(
+        (r) => r.version === 2 && r.jd === run.jd && P.typeOf(r.model) !== P.typeOf(run.model),
+      )
+    : undefined;
 // Only identical searches can be compared.
 const comparable = (a, b) =>
   a.version === 2 &&
@@ -1189,6 +1410,15 @@ module.exports = {
   githubChecks,
   allChecks,
   exaQuery,
+  quickQueries,
+  quickCheck,
+  asCheck,
+  exaFor,
+  exaFinds,
+  exaPeople,
+  exaState,
+  headlineWords,
+  otherModel,
   overview,
   comparable,
   search,

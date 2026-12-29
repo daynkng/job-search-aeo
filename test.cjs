@@ -601,12 +601,13 @@ test("A saved three-query result still opens and is never compared", () => {
   assert.equal(A.lookedFor(run, [], profile).total, 1);
   assert.equal(A.journey(run.searches[0]).steps[0].mode, "explore");
 });
-test("Searches carry no identity, and one failure is contained", async (t) => {
+test("Searches carry no identity, and Exa runs only when asked", async (t) => {
   const sent = [];
+  let down = false;
   t.mock.method(global, "fetch", async (url, { body }) => {
     sent.push([url, body]);
     if (url.includes("exa")) return Response.json({ results: [] });
-    if (body.includes("Who would be")) return new Response("", { status: 429 });
+    if (down) return new Response("", { status: 429 });
     return Response.json({
       status: "completed",
       output: [
@@ -618,8 +619,15 @@ test("Searches carry no identity, and one failure is contained", async (t) => {
   const run = await A.search({ model: "gpt-6.2-sol", keys: { openai: "k", exa: "e" }, job, profile });
   assert(!sent.some(([, b]) => /morgan/i.test(b)));
   assert(sent.some(([, b]) => b.includes(jd)));
-  assert.equal(sent.filter(([, b]) => /job \(2 to 5 years\)/.test(b)).length, 2);
-  assert.match(run.searches[1].error, /rate or credit limit/);
+  assert.equal(sent.filter(([, b]) => /job \(2 to 5 years\)/.test(b)).length, 1);
+  assert.deepEqual(run.searches.map((s) => s.kind), ["full"]);
+  // Running the AI search alone doesn't pay for Exa's again.
+  sent.length = 0;
+  const alone = await A.search({ model: "gpt-6.2-sol", keys: { openai: "k", exa: "e" }, job, profile, people: [] });
+  assert.equal(alone.people, null);
+  assert(!sent.some(([u]) => u.includes("exa.ai/search")));
+  down = true;
+  await assert.rejects(A.search({ model: "gpt-6.2-sol", keys: { openai: "k", exa: "e" }, job, profile }), /rate or credit limit/);
   assert.equal(A.overview(run, profile).headline, "AI search didn’t find you.");
 });
 
@@ -764,6 +772,258 @@ test("The review sees no rationale, and only accepted edits remain", async () =>
   assert.equal((await go([{ id: 0, decision: "accept" }], disputed)).edits.length, 0);
 });
 
+/* Exa on its own */
+test("The old broad question is left out of saved results", () => {
+  const old = { ...traced(), looked: { words: [] } };
+  const run = A.normalize(old);
+  assert.deepEqual(run.searches.map((s) => s.kind), ["full"]);
+  assert.equal(run.looked, undefined);
+  assert.equal(old.searches.length, 2);
+});
+test("Exa's profiles show who the AI search named too", () => {
+  const people = [{ title: "Ana Other | PM", url: "https://linkedin.com/in/ana", headline: "PM at Acme" }, { title: "Zed", url: profile.links[1], headline: "" }];
+  const list = A.exaPeople(people, A.everyone(traced(), profile), profile, "Acme");
+  assert.deepEqual(list.map((p) => [p.name, p.ai, p.you, p.insider]), [["Ana Other", true, false, true], ["Zed", false, true, false]]);
+});
+const linkedIn = (extra = {}) => ({
+  platform: "LinkedIn", via: "Exa", url: profile.links[1], link: profile.links[1], date: "2026-12-23T00:00:00.000Z",
+  text: "# Morgan Example\nSearch Engineer | Archivist | Advisor @ Acme\nUnited States\n## About\nI build search.",
+  ...extra,
+});
+const looked = { words: ["product manager", "agentic search", "product manager agentic", "Morgan Example", "search quality", "evals"].map((phrase) => ({ phrase, times: 3, on: [] })) };
+const roleJob = { jd: "Acme needs a product manager for agentic search. Own agentic search quality. Improve search quality.", title: "Product Manager, Agentic Search", company: "Acme", level: "" };
+test("Quick searches never name the user or the company, and don't repeat", () => {
+  const go = (x) => A.quickQueries({ job: roleJob, looked, pages: [linkedIn()], profile, ...x });
+  const list = go({});
+  assert.deepEqual(list.map((q) => q.kind), ["jd", "title", "phrase", "phrase", "field"]);
+  assert(!list.some((q) => /morgan|acme/i.test(q.query)), JSON.stringify(list));
+  assert.deepEqual(list.slice(2, 4).map((q) => q.query), ["product manager search quality", "product manager evals"]);
+  assert.equal(list[4].query, "Search Engineer, Archivist");
+  assert.equal(go({ field: "Search products" }).at(-1).query, "Search products");
+  assert.equal(go({ field: "Morgan Example, search" }).some((q) => q.kind === "field"), false);
+  // Without a search, the phrases come from the job description.
+  const first = go({ looked: null });
+  assert.equal(first.length, 4);
+  assert.match(first[2].query, /search quality/);
+  assert.throws(() => go({ job: { ...roleJob, jd: "Someone like Morgan Example" } }), /contains your name/);
+});
+test("A quick check keeps failures apart and compares only like with like", async (t) => {
+  const counts = [];
+  t.mock.method(global, "fetch", async (url, { body }) => {
+    const { query, numResults } = JSON.parse(body);
+    counts.push(numResults);
+    if (query === roleJob.title) return new Response("", { status: 500 });
+    return Response.json({ results: [{ title: "Ana", url: "https://linkedin.com/in/ana", text: "# Ana\nPM" }, { title: "Morgan", url: profile.links[1], text: "# M\nEngineer" }] });
+  });
+  const run = () => A.quickCheck({ key: "e", job: roleJob, looked, pages: [linkedIn()], profile });
+  const a = { ...(await run()), time: "2026-12-01T00:00:00.000Z" };
+  assert.deepEqual(counts.sort((x, y) => x - y), [25, 25, 25, 25, 100]);
+  assert.equal(a.copy, linkedIn().date);
+  assert.equal(a.rows.filter((r) => r.error).length, 1);
+  const b = structuredClone({ ...a, id: "b", time: "2026-12-08T00:00:00.000Z" });
+  b.rows[0].rank = 1;
+  b.rows[2].total = 9;
+  const shown = A.exaFor({ jd: roleJob.jd, checks: [b, a], newest: true });
+  assert.deepEqual([shown.rows[0].rank, shown.rows[0].before.rank], [1, 2]);
+  assert.equal(shown.rows[2].before, undefined);
+  assert.equal(A.exaFor({ jd: "another job", checks: [a], newest: true }), null);
+  assert.equal(A.exaFinds(shown), true);
+  assert.equal(A.exaFinds({ rows: [{ kind: "jd", rank: null }, { kind: "field", rank: 3 }] }), false);
+  assert.equal(A.exaFinds({ rows: [{ kind: "jd", error: "x" }] }), null);
+  assert.equal(A.exaFinds(null), null);
+  // A full search passes its own result in, so that query isn't paid for twice.
+  counts.length = 0;
+  await A.quickCheck({ key: "e", given: { results: [] }, job: roleJob, looked, pages: [], profile });
+  assert(!counts.includes(100));
+});
+test("The two kinds of search lead to one suggestion", () => {
+  const look = (text, found, extra) => A.overview({ version: 2, searches: [answer(text, extra)] }, profile, found);
+  const out = "## Recommended\n1. **Ana** https://ana.example\n\n## Considered, left out\n1. **Morgan Example** — [Site](" + page + ") — Thin.";
+  assert.equal(look("1. Ana", false).start, "linkedin");
+  assert.match(look("1. Ana", false).headline, /^Neither/);
+  assert.equal(look("1. Ana", true).start, "pages");
+  assert.match(look("1. Ana", true).headline, /Exa finds you/);
+  assert.match(look(out, false).suggests, /in line/);
+  assert.match(look(out, true).suggests, /reason the AI gave/);
+  assert.doesNotMatch(look("x", true, { cites: [page] }).suggests, /reason/);
+  assert.equal(look("## Recommended\n1. **Morgan Example** " + page, true).start, "keep");
+  assert.equal(look("1. Ana", null).suggests, "");
+  assert.equal(A.overview({ version: 2, searches: [{ kind: "full", error: "x" }] }, profile, true).suggests, "");
+});
+test("Rechecking is suggested only once Exa has the new text", () => {
+  const edit = { platform: "LinkedIn", location: "Headline", after: "Search products & retrieval", done: "2026-12-22T00:00:00.000Z" };
+  const state = (page, e = edit, last) => A.exaState({ pages: page ? [page] : [], edits: [e], last })?.state;
+  assert.equal(state(linkedIn({ date: "2026-12-20T00:00:00.000Z" })), "wait");
+  assert.equal(state(linkedIn()), "missed");
+  const fresh = linkedIn({ text: "# Morgan\nSearch Products & Retrieval" });
+  assert.equal(state(fresh), "ready");
+  assert.equal(state(fresh, edit, { copy: fresh.date }), "checked");
+  // Pasted text is the user's own, so Exa's copy still decides.
+  assert.equal(state({ ...fresh, via: undefined, pasted: true, copy: { text: linkedIn().text, date: "2026-12-20" } }), "wait");
+  assert.equal(state(linkedIn(), { ...edit, done: null }), "none");
+  assert.equal(state(null), undefined);
+});
+test("Headline words leave out employers and compare with the user's", () => {
+  const heads = ["Product Manager at Google | Search", "Senior Product Manager @ Acme", "Product Manager, Search", "Search Engineer at Google"];
+  const w = A.headlineWords(heads, [linkedIn()]);
+  assert.deepEqual(w.words, [{ word: "product manager", times: 3, yours: false }, { word: "search", times: 3, yours: true }]);
+  assert.equal(A.headlineWords(heads, []).words[0].yours, null);
+  assert.deepEqual(A.headlineWords([], []).words, []);
+});
+test("Two AIs on one job are shown together but never as before and after", () => {
+  const a = { version: 2, id: "a", jd, model: "gpt-6.2-sol", searches: [answer("1. Ana")] };
+  const b = { ...a, id: "b", model: "claude-sonnet-5-6" };
+  assert.equal(A.otherModel(a, [a, b]).id, "b");
+  assert.equal(A.otherModel(a, [a, { ...b, jd: "other" }]), undefined);
+  assert.equal(A.otherModel(a, [a, { ...a, id: "c", model: "gpt-6-luna" }]), undefined);
+  assert.equal(A.comparable(a, b), false);
+});
+
+/* Subscriptions */
+const Plans = require("./plans.cjs");
+const jsonl = (events) => events.map((e) => JSON.stringify(e)).join("\n") + "\nnot json\n";
+const claudeRun = (result = {}) =>
+  jsonl([
+    { type: "system", subtype: "init" },
+    { type: "assistant", message: { content: [{ type: "thinking", thinking: "Plan" }, { type: "tool_use", id: "1", name: "WebSearch", input: { query: "pm search" } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "1" }] }, tool_use_result: { results: [{ content: [{ title: "A", url: "https://ana.example/about" }, { title: "B", url: page }] }, "note"] } },
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "2", name: "WebFetch", input: { url: "https://ana.example/about" } }, { type: "tool_use", id: "3", name: "WebFetch", input: { url: "https://x.example" } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "2" }] }, tool_use_result: { url: "https://ana.example/about", code: 200, result: "Ana leads search" } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "3", is_error: true }] }, tool_use_result: "Error" },
+    { type: "result", subtype: "success", is_error: false, result: "## Recommended\n1. **Ana Other** — Led search. [Site](https://ana.example/about)", ...result },
+  ]);
+const codexRun = (results = true) => {
+  const item = (x) => ({ type: "item.completed", item: { type: "web_search", ...x } });
+  const with_ = (r) => (results ? { results: r } : {});
+  return jsonl([
+    { type: "thread.started" },
+    { type: "item.completed", item: { type: "agent_message", text: "I’ll look.", phase: "commentary" } },
+    item({ query: "pm search", action: { type: "search", query: "pm search" }, ...with_([{ url: page }]) }),
+    item({ query: "", action: { type: "other" }, ...with_([{ url: "https://ana.example/about" }]) }),
+    item({ query: "", action: { type: "other" }, ...with_([{ title: "Internal Error" }]) }),
+    { type: "item.completed", item: { type: "agent_message", text: "1. **Ana Other** — Led search. https://ana.example/about", phase: "final_answer" } },
+    { type: "turn.completed" },
+  ]);
+};
+// Stand-ins for the real tools, first on the PATH.
+function fakeTools(t, answers) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tools-"));
+  const log = path.join(dir, "log.jsonl");
+  for (const [name, a] of Object.entries(answers))
+    fs.writeFileSync(
+      path.join(dir, name),
+      `#!${process.execPath}
+const fs = require("fs"), args = process.argv.slice(2);
+if (args[1] === "status") { process.stdout.write(${JSON.stringify(a.status)}); process.exit(); }
+const input = fs.readFileSync(0, "utf8");
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ name: ${JSON.stringify(name)}, args, input, env: process.env, cwd: process.cwd(), files: fs.readdirSync(".") }) + "\\n");
+process.stdout.write(${JSON.stringify(a.out || "")});
+process.stderr.write(${JSON.stringify(a.err || "")});
+process.exitCode = ${a.code || 0};
+`,
+      { mode: 0o755 },
+    );
+  const before = process.env.PATH;
+  process.env.PATH = dir + path.delimiter + before;
+  t.after(() => {
+    process.env.PATH = before;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []) };
+}
+const onPlan = JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty" });
+const chatGPT = "Logged in using ChatGPT\n";
+
+test("Both tools' records become the same steps", () => {
+  const c = Plans.parseClaude(claudeRun());
+  assert.deepEqual(c.steps.map((s) => [s.type, s.ok]), [["thought", undefined], ["search", true], ["open", true], ["open", false]]);
+  assert.deepEqual(c.steps[1].urls, ["https://ana.example/about", page]);
+  assert.match(c.text, /^## Recommended/);
+  const x = Plans.parseCodex(codexRun());
+  assert.deepEqual(x.steps.map((s) => [s.type, s.ok]), [["search", true], ["open", true], ["open", false]]);
+  assert.equal(x.partial, false);
+  assert.match(x.text, /^1\. /);
+  assert.equal(Plans.parseCodex(codexRun(false)).partial, true);
+  assert.equal(Plans.parseClaude("").error, "unfinished");
+  assert.equal(Plans.parseCodex(jsonl([{ type: "turn.failed", error: { message: "usage limit" } }])).error, "usage limit");
+});
+test("Only a plan sign-in counts as ready", () => {
+  const claude = (x) => Plans.readStatus("claude", { out: JSON.stringify(x), err: "" });
+  assert.equal(claude(JSON.parse(onPlan)), "ready");
+  assert.equal(claude({ loggedIn: true, authMethod: "api_key", apiProvider: "firstParty" }), "key");
+  assert.equal(claude({ loggedIn: true, authMethod: "claude.ai", apiProvider: "bedrock" }), "key");
+  assert.equal(claude({ loggedIn: false }), "out");
+  assert.equal(Plans.readStatus("claude", { out: "?", err: "" }), "out");
+  const codex = (err) => Plans.readStatus("openai", { out: "", err });
+  assert.deepEqual([codex(chatGPT), codex("Logged in using an API key - sk-***"), codex("Not logged in")], ["ready", "key", "out"]);
+});
+test("A plan search is blind, locked down and never given an API key", async (t) => {
+  const tools = fakeTools(t, { claude: { status: onPlan, out: claudeRun() }, codex: { status: chatGPT, out: codexRun() } });
+  for (const k of ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) {
+    const was = process.env[k];
+    process.env[k] = "secret-" + k;
+    t.after(() => (was === undefined ? delete process.env[k] : (process.env[k] = was)));
+  }
+  t.mock.method(global, "fetch", async () => assert.fail("used the API"));
+  for (const model of ["plan:claude-sonnet-5-6", "plan:gpt-6.2-sol"]) {
+    const run = await A.search({ model, keys: { openai: "k", claude: "k" }, job, profile });
+    const [s] = run.searches;
+    assert.deepEqual([s.found.includes(page), s.cites, A.stage(s, profile).stage], [true, ["https://ana.example/about"], "found"]);
+    assert.equal(A.everyone(run, profile)[0].name, "Ana Other");
+    assert.equal(run.model, model);
+  }
+  const [c, x] = tools.calls();
+  for (const call of [c, x]) {
+    assert(!/morgan/i.test(call.args.join(" ") + call.input));
+    assert(!/secret-/.test(JSON.stringify(call.env)));
+    assert(call.input.includes(jd));
+    assert(!call.args.join(" ").includes(jd));
+    assert.deepEqual(call.files, []);
+    assert(!fs.existsSync(call.cwd));
+  }
+  const after = (call, flag) => call.args[call.args.indexOf(flag) + 1];
+  assert.equal(after(c, "--tools"), "WebSearch,WebFetch");
+  assert(c.args.includes("--safe-mode") && c.args.includes("--no-session-persistence"));
+  assert.equal(after(c, "--model"), "claude-sonnet-5-6");
+  assert(x.args.includes("--ephemeral") && x.args.includes("--ignore-user-config") && x.args.includes("skills.include_instructions=false"));
+  assert(x.args.some((v, i) => v === "shell_tool" && x.args[i - 1] === "--disable"));
+  assert(!x.args.some((v) => /danger|bypass|workspace-write/.test(v)));
+});
+test("Suggestions on a plan get no web tools", async (t) => {
+  const tools = fakeTools(t, { claude: { status: onPlan, out: claudeRun({ result: 'Here: {"a":1}' }) } });
+  assert.deepEqual(await P.json("plan:claude-haiku-5-5", {}, "Return JSON"), { a: 1 });
+  const { args } = tools.calls()[0];
+  assert.equal(args[args.indexOf("--tools") + 1], "");
+  assert(!args.includes("--allowedTools"));
+});
+test("Plan problems are explained and never fall back to a key", async (t) => {
+  t.mock.method(global, "fetch", async () => assert.fail("used the API"));
+  const ask = () => P.json("plan:claude-haiku-5-5", { claude: "k" }, "x");
+  const set = (a) => fakeTools(t, { claude: { status: onPlan, ...a } });
+  set({ out: claudeRun({ is_error: true, result: "You've hit your session limit · resets 3pm" }), code: 1 });
+  await assert.rejects(ask(), /reached a limit on your Claude plan/);
+  set({ status: JSON.stringify({ loggedIn: false }) });
+  await assert.rejects(ask(), /isn’t signed in. Run “claude auth login”/);
+  set({ status: JSON.stringify({ loggedIn: true, authMethod: "api_key", apiProvider: "firstParty" }) });
+  await assert.rejects(ask(), /signed in with an API key, not a plan/);
+  set({ out: "garbage", code: 0 });
+  await assert.rejects(ask(), /couldn’t finish/);
+  set({ err: "error: unknown option '--safe-mode'", code: 1 });
+  await assert.rejects(ask(), /Update Claude Code/);
+  set({ out: claudeRun({ result: "No JSON" }) });
+  await assert.rejects(ask(), /unreadable answer/);
+  const { command } = Plans.tools.claude;
+  Plans.tools.claude.command = "no-such-tool-here";
+  t.after(() => (Plans.tools.claude.command = command));
+  await assert.rejects(ask(), /isn’t installed/);
+  assert.equal(await Plans.status("claude"), "missing");
+});
+test("A tool that hangs is stopped and its folder removed", async () => {
+  const r = await Plans.run(process.execPath, ["-e", "console.log(process.cwd());setInterval(()=>{},1000)"], { seconds: 0.6 });
+  assert.match(r.stopped, /too long/);
+  assert(!fs.existsSync(r.out.trim()));
+});
+
 /* Server */
 test("The server guards requests, hides keys and enforces the limit", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "visibility-"));
@@ -811,5 +1071,12 @@ test("The server guards requests, hides keys and enforces the limit", async (t) 
     (await send({ ...form, jd: "We want someone just like Morgan to lead our search product team." })).body.error,
     /contains your name/,
   );
+  assert.match((await send({ op: "quick" })).body.error, /job description first/);
+  // A plan needs no key and sets nothing aside.
+  const plan = await send({ op: "settings", model: "plan:claude-haiku-5-5", limit: "0" });
+  assert.equal(plan.status, 200);
+  assert.equal(plan.body.aiCost, 0);
+  assert(["ready", "key", "out", "missing"].includes(plan.body.plans.claude.state));
+  assert.equal((await send({ op: "settings", model: "plan:nope", limit: "0" })).status, 400);
   assert.equal((await send({ op: "erase" })).body.keys.openai, false);
 });
